@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "args.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -345,14 +346,25 @@ __global__ void extract_topk(
 }
 
 // host side: setup, execute, benchmark, and verify
-int main() {
-    const int B = 32;
-    const int N = 48000;
-    const int D = 128;
-    const int k = 128;
+int main(int argc, char** argv) {
+    const Args args = parse_args(argc, argv);
+    const int B = args.B;
+    const int N = args.N;
+    const int D = args.D;
+    const int k = args.k;
 
-    const int iterations = 100;
+    const int iterations = args.iterations;
     const int num_tiles = (N + TILE - 1) / TILE;
+
+    // configurations this version can't handle
+    require(D <= MAX_DIM, "D must be <= MAX_DIM (128)");
+
+    // The warp bitonic network needs a power-of-two list width that fits in one warp,
+    // so every per-tile and merged list is K = next_pow2(k) wide; only the first k
+    // are extracted at the end. This lets non-power-of-two k (e.g. 10) work.
+    int K = 1;
+    while (K < k) K <<= 1;
+    require(K <= WARP_SIZE, "k must be <= 32 (one warp holds a list)");
 
     printf("Tiled Fused CUDA Hard-Negative Mining\n");
 
@@ -414,19 +426,11 @@ int main() {
     CUDA_CHECK(cudaMalloc((void**)&d_queries, B * D * sizeof(float)));
     CUDA_CHECK(cudaMalloc((void**)&d_candidates, N * D * sizeof(float)));
     CUDA_CHECK(cudaMalloc((void**)&d_topk_scores, B * k * sizeof(float)));
-    CUDA_CHECK(cudaMalloc((void**)&d_partial_scores, B * num_tiles * k * sizeof(float)));
-    CUDA_CHECK(cudaMalloc((void**)&d_partial_indices, B * num_tiles * k * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&d_partial_scores, B * num_tiles * K * sizeof(float)));
+    CUDA_CHECK(cudaMalloc((void**)&d_partial_indices, B * num_tiles * K * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_query_labels, B * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_candidate_labels, N * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_topk_indices, B * k * sizeof(int)));
-
-    int K = 1;
-    while (K < k) K <<= 1;
-
-    if (K > 32) {
-        fprintf(stderr, "This implementation supports k <= 32\n");
-        return 1;
-    }
 
     int max_merge_lists = (num_tiles + 1) / 2;
     size_t merge_count = (size_t)B * max_merge_lists * K;
@@ -460,9 +464,6 @@ int main() {
     dim3 threads(QUERIES_PER_BLOCK * WARP_SIZE); //256 threads
     dim3 blocks(num_tiles, (B + QUERIES_PER_BLOCK - 1) / QUERIES_PER_BLOCK);
 
-    const int finalists_per_query = num_tiles * k;
-    const size_t merge_smem = finalists_per_query * (sizeof(float) + sizeof(int));
-
     // Execute both kernels
     auto run = [&]() {
         tiled_fused_kernel<<<blocks, threads>>>(
@@ -472,12 +473,12 @@ int main() {
             d_candidate_labels,
             d_partial_scores,
             d_partial_indices,
-            B, N, D, k, num_tiles
+            B, N, D, K, num_tiles // per-tile top-K (K = next_pow2(k))
         );
         CUDA_CHECK(cudaGetLastError());
-    
+
         int lists = num_tiles;
-        int input_width = k;
+        int input_width = K;
 
         const float* src_scores = d_partial_scores;
         const int* src_indices = d_partial_indices;

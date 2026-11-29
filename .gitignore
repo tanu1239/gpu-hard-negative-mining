@@ -9,3 +9,9 @@ torch-env/
 
 # CUDA build files
 *.o
+
+# compiled benchmark binaries (bench.sh)
+build/
+
+# milestone report lives in our Google Doc
+milestone.md

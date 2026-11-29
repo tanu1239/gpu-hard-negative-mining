@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "args.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -196,14 +197,19 @@ __global__ void merge_topk_kernel(
 }
 
 // host side: setup, execute, benchmark, and verify
-int main() {
-    const int B = 32;
-    const int N = 100000;
-    const int D = 128;
-    const int k = 10;
+int main(int argc, char** argv) {
+    const Args args = parse_args(argc, argv);
+    const int B = args.B;
+    const int N = args.N;
+    const int D = args.D;
+    const int k = args.k;
 
-    const int iterations = 100;
+    const int iterations = args.iterations;
     const int num_tiles = (N + TILE - 1) / TILE;
+
+    // configurations this version can't handle
+    require(D <= 128, "D must be <= 128");
+    require(k <= MAX_K, "k must be <= MAX_K (32)");
 
     printf("warp Fused CUDA Hard-Negative Mining\n");
 

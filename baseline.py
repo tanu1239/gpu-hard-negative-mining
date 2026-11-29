@@ -1,4 +1,6 @@
 
+import argparse
+
 import torch
 import torch.nn.functional as F
 
@@ -18,12 +20,18 @@ def hard_negative_mining(queries, candidates, query_labels, candidate_labels, k)
 
 
 def main():
+    # same flags and defaults as the CUDA versions (see args.h)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("-B", type=int, default=32, help="number of queries")
+    parser.add_argument("-N", type=int, default=100_000, help="number of candidates")
+    parser.add_argument("-D", type=int, default=128, help="embedding dimension")
+    parser.add_argument("-k", type=int, default=10, help="negatives per query")
+    parser.add_argument("-i", type=int, default=100, help="timed iterations")
+    args = parser.parse_args()
+
     device = "cuda"
 
-    B = 32
-    N = 100_000
-    D = 128
-    k = 10
+    B, N, D, k = args.B, args.N, args.D, args.k
 
     torch.manual_seed(42)
 
@@ -46,7 +54,7 @@ def main():
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
 
-    iterations = 100
+    iterations = args.i
 
     start.record()
 

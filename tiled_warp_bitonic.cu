@@ -1,4 +1,5 @@
 #include <cuda_runtime.h>
+#include "args.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -275,14 +276,21 @@ __global__ void bitonic_merge_kernel(
 
 
 // host side: setup, execute, benchmark, and verify
-int main() {
-    const int B = 32;
-    const int N = 100000;
-    const int D = 128;
-    const int k = 10;
+int main(int argc, char** argv) {
+    const Args args = parse_args(argc, argv);
+    const int B = args.B;
+    const int N = args.N;
+    const int D = args.D;
+    const int k = args.k;
 
-    const int iterations = 100;
+    const int iterations = args.iterations;
     const int num_tiles = (N + TILE - 1) / TILE;
+
+    // configurations this version can't handle
+    require(D <= MAX_DIM, "D must be <= MAX_DIM (128)");
+    require(k <= SELECT_K, "k must be <= SELECT_K (16)");
+    require((num_tiles * k + BITONIC_MERGE_TILE - 1) / BITONIC_MERGE_TILE * k <= BITONIC_MERGE_TILE,
+            "second merge pass must fit in one 256-entry block (num_tiles * k <= ~6500)");
 
     printf("Tiled Fused CUDA Hard-Negative Mining\n");
 
