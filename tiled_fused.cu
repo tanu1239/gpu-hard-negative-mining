@@ -16,6 +16,8 @@
 #define FULL_MASK 0xffffffff
 #define MERGE_THREADS 256 //threads per merge block
 #define MERGE_WARPS (MERGE_THREADS / WARP_SIZE) // 8 warps
+#define BLOCK_THREADS (QUERIES_PER_BLOCK * WARP_SIZE) // 256 (how many threads in a block)
+#define LOADS_PER_THREAD (CANDS_PER_PASS * MAX_DIM / BLOCK_THREADS) //32*128/256 = 16 
 
 // just for debugging purposes to catch errors and stuff
 #define CUDA_CHECK(call) do {                                \
@@ -37,7 +39,7 @@ __global__ void tiled_fused_kernel(
     int* partial_indices,
     int B, int N, int D, int k, int num_tiles
 ) {
-    __shared__ float Queries[QUERIES_PER_BLOCK][MAX_DIM];
+    __shared__ float Queries[QUERIES_PER_BLOCK][MAX_DIM]; // e.g. 8 queries x 128 dims
 
     //Holds the current pass's 32 candidates
     __shared__ float Candidates[CANDS_PER_PASS][MAX_DIM + 1]; //+1 pad to avoid bank conflicts between threads
@@ -46,8 +48,10 @@ __global__ void tiled_fused_kernel(
     int tid = threadIdx.x;
     int warp = tid / WARP_SIZE; //which query for this block
     int lane = tid % WARP_SIZE; //position within group of 32 candidates
-    int tile = blockIdx.x; //which chunk
-    int qBase = blockIdx.y * QUERIES_PER_BLOCK; //the first query
+    // query group is the fast grid dimension, so the blocks that share a candidate
+    // tile run back-to-back and all but the first read it from L2 instead of DRAM
+    int tile = blockIdx.y; //which chunk
+    int qBase = blockIdx.x * QUERIES_PER_BLOCK; //the first query
     int q = qBase + warp; //This thread's query
 
     //Copies this block's queries into shared memory
@@ -59,6 +63,16 @@ __global__ void tiled_fused_kernel(
     }
 
     float my_scores[NUM_PASSES];
+    float next[LOADS_PER_THREAD]; //A register buffer for the next pass's candidate
+
+    //Load pass 1 into registers
+    for (int j = 0; j < LOADS_PER_THREAD; j++) {
+        int i   = tid + j * BLOCK_THREADS;
+        int row = i / D;
+        int d   = i % D;
+        int c   = tile * TILE + row;
+        next[j] = (i < CANDS_PER_PASS * D && c < N) ? candidates[c * D + d] : 0.0f;
+    }
 
     //Scores this chunk
     for (int p = 0; p < NUM_PASSES; p++) {
@@ -66,21 +80,34 @@ __global__ void tiled_fused_kernel(
         __syncthreads();
 
         //Copy this passes's 32 candidate into shared memory (all 8 warps/queries reuses this)
-        for (int i = tid; i < CANDS_PER_PASS * D; i += blockDim.x) {
-            int row = i / D;
-            int d   = i % D;
-            int c   = cBase + row;
-            Candidates[row][d] = (c < N) ? candidates[c * D + d] : 0.0f;
+        //Moves from register to shared memory
+        for (int j = 0; j < LOADS_PER_THREAD; j++) {
+            int i = tid + j * BLOCK_THREADS;
+            if (i < CANDS_PER_PASS * D) {
+                Candidates[i / D][i % D] = next[j];
+            }    
         }
         __syncthreads(); 
 
-        //Computes score
+        //Continues to prefetch
+        if (p + 1 < NUM_PASSES) {
+            for (int j = 0; j < LOADS_PER_THREAD; j++) {
+                int i   = tid + j * BLOCK_THREADS;
+                int row = i / D;
+                int d   = i % D;
+                int c   = cBase + CANDS_PER_PASS + row;
+                next[j] = (i < CANDS_PER_PASS * D && c < N) ? candidates[c * D + d] : 0.0f;
+            }
+        }
+
+        //Computes score (while loads are in flight)
         int c = cBase + lane;
         float s = -INFINITY;
         if (q < B && c < N && query_labels[q] != candidate_labels[c]) {
             s = 0.0f;
-            for (int d = 0; d < D; d++)
+            for (int d = 0; d < D; d++){
                 s += Queries[warp][d] * Candidates[lane][d]; //Dot product
+            }
         }
         my_scores[p] = s;
     }
@@ -308,7 +335,7 @@ int main(int argc, char** argv) {
 
     // Kernel launch configurations
     dim3 threads(QUERIES_PER_BLOCK * WARP_SIZE); //256 threads
-    dim3 blocks(num_tiles, (B + QUERIES_PER_BLOCK - 1) / QUERIES_PER_BLOCK);
+    dim3 blocks((B + QUERIES_PER_BLOCK - 1) / QUERIES_PER_BLOCK, num_tiles); // (query groups, tiles)
 
     const int finalists_per_query = num_tiles * k;
     const size_t merge_smem = finalists_per_query * (sizeof(float) + sizeof(int));
