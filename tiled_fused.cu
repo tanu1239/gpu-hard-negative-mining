@@ -8,7 +8,9 @@
 #define TILE 256
 #include <algorithm>
 #include <utility>
-#define QUERIES_PER_BLOCK 8 // queries per block/warps per block
+#define WARPS_PER_BLOCK 8
+#define QUERIES_PER_WARP 4
+#define QUERIES_PER_BLOCK (WARPS_PER_BLOCK * QUERIES_PER_WARP)
 #define CANDS_PER_PASS 32 // candidates copied per pass
 #define NUM_PASSES (TILE / CANDS_PER_PASS)
 #define MAX_DIM 128 // max embedding size
@@ -16,7 +18,7 @@
 #define FULL_MASK 0xffffffff
 #define MERGE_THREADS 256 //threads per merge block
 #define MERGE_WARPS (MERGE_THREADS / WARP_SIZE) // 8 warps
-#define BLOCK_THREADS (QUERIES_PER_BLOCK * WARP_SIZE) // 256 (how many threads in a block)
+#define BLOCK_THREADS (WARPS_PER_BLOCK * WARP_SIZE) // 256 (how many threads in a block)
 #define LOADS_PER_THREAD (CANDS_PER_PASS * MAX_DIM / BLOCK_THREADS) //32*128/256 = 16 
 
 // just for debugging purposes to catch errors and stuff
@@ -46,14 +48,22 @@ __global__ void tiled_fused_kernel(
 
 
     int tid = threadIdx.x;
-    int warp = tid / WARP_SIZE; //which query for this block
+    int warp = tid / WARP_SIZE; //which warp this thread is in
     int lane = tid % WARP_SIZE; //position within group of 32 candidates
     // query group is the fast grid dimension, so the blocks that share a candidate
     // tile run back-to-back and all but the first read it from L2 instead of DRAM
     int tile = blockIdx.y; //which chunk
     int qBase = blockIdx.x * QUERIES_PER_BLOCK; //the first query
-    int q = qBase + warp; //This thread's query
 
+    int qWarp = qBase + warp * QUERIES_PER_WARP; // this warp's first query
+    int qRow = warp * QUERIES_PER_WARP; // this warp's first row
+
+    //Each query's label, loaded once instead of every pass
+    int qlabel[QUERIES_PER_WARP];
+    for (int j = 0; j < QUERIES_PER_WARP; j++)
+        qlabel[j] = (qWarp + j < B) ? query_labels[qWarp + j] : -1;
+
+        
     //Copies this block's queries into shared memory
     for (int i = tid; i < QUERIES_PER_BLOCK * D; i += blockDim.x) {
         int row = i / D;
@@ -62,7 +72,7 @@ __global__ void tiled_fused_kernel(
         Queries[row][d] = (qi < B) ? queries[qi * D + d] : 0.0f;
     }
 
-    float my_scores[NUM_PASSES];
+    float my_scores[QUERIES_PER_WARP][NUM_PASSES];
     float next[LOADS_PER_THREAD]; //A register buffer for the next pass's candidate
 
     //Load pass 1 into registers
@@ -75,6 +85,8 @@ __global__ void tiled_fused_kernel(
     }
 
     //Scores this chunk
+    // unrolls here and on every loop indexing my_scores to place elements in registers instead of the stack
+    #pragma unroll
     for (int p = 0; p < NUM_PASSES; p++) {
         int cBase = tile * TILE + p * CANDS_PER_PASS; //first candidate
         __syncthreads();
@@ -102,82 +114,112 @@ __global__ void tiled_fused_kernel(
 
         //Computes score (while loads are in flight)
         int c = cBase + lane;
-        float s = -INFINITY;
-        if (q < B && c < N && query_labels[q] != candidate_labels[c]) {
-            s = 0.0f;
-            for (int d = 0; d < D; d++){
-                s += Queries[warp][d] * Candidates[lane][d]; //Dot product
+        int clabel = (c < N) ? candidate_labels[c] : -1;
+
+        float acc[QUERIES_PER_WARP];
+        for (int j = 0; j < QUERIES_PER_WARP; j++) acc[j] = 0.0f;
+
+        for (int d = 0; d < D; d++) {
+            float cv = Candidates[lane][d]; // read the candidate once
+            for (int j = 0; j < QUERIES_PER_WARP; j++)
+            {
+                acc[j] += Queries[qRow + j][d] * cv; //use the candidate for all 4 queries
             }
         }
-        my_scores[p] = s;
+
+        #pragma unroll
+        for (int j = 0; j < QUERIES_PER_WARP; j++) {
+            bool valid = (qWarp + j < B) && (c < N) && (qlabel[j] != clabel);
+            my_scores[j][p] = valid ? acc[j] : -INFINITY;
+        }
     }
 
-    for (int r = 0; r < k; r++) {
-        //Finds best own score
-        float best = -INFINITY;
-        int best_p = 0;
-        for (int p = 0; p < NUM_PASSES; p++) {
-            if (my_scores[p] > best) {
-                best = my_scores[p];
-                best_p = p;
+    // Top k for each of this warp's queries, one query at a time.
+    #pragma unroll
+    for (int j = 0; j < QUERIES_PER_WARP; j++) {
+        int q = qWarp + j; // this query's global index
+
+        for (int r = 0; r < k; r++) {
+            //Finds best own score
+            float best = -INFINITY;
+            int best_p = 0;
+            #pragma unroll
+            for (int p = 0; p < NUM_PASSES; p++) {
+                if (my_scores[j][p] > best) {
+                    best = my_scores[j][p];
+                    best_p = p;
+                }
             }
-        }
-        int best_idx = tile * TILE + best_p * CANDS_PER_PASS + lane;
+            int best_idx = tile * TILE + best_p * CANDS_PER_PASS + lane;
 
-        // finds the best score/index across the warp
-        for (int offset = 16; offset > 0; offset /= 2) {
-            float other_score = __shfl_down_sync(FULL_MASK, best, offset);
-            int other_idx = __shfl_down_sync(FULL_MASK, best_idx, offset);
-            if (other_score > best) {
-                best = other_score;
-                best_idx = other_idx;
+            // finds the best score/index across the warp
+            for (int offset = 16; offset > 0; offset /= 2) {
+                float other_score = __shfl_down_sync(FULL_MASK, best, offset);
+                int other_idx = __shfl_down_sync(FULL_MASK, best_idx, offset);
+                if (other_score > best) {
+                    best = other_score;
+                    best_idx = other_idx;
+                }
             }
-        }
-        best = __shfl_sync(FULL_MASK, best, 0); //broadcasts winner
-        best_idx = __shfl_sync(FULL_MASK, best_idx, 0);
+            best = __shfl_sync(FULL_MASK, best, 0); //broadcasts winner
+            best_idx = __shfl_sync(FULL_MASK, best_idx, 0);
 
-        // one thread per warp writes the winner
-        if (lane == 0 && q < B) {
-            int out = (q * num_tiles + tile) * k + r;
-            partial_scores[out]  = best;
-            partial_indices[out] = (best == -INFINITY) ? -1 : best_idx;
-        }
+            // one thread per warp writes the winner
+            if (lane == 0 && q < B) {
+                int out = (q * num_tiles + tile) * k + r;
+                partial_scores[out] = best;
+                partial_indices[out] = (best == -INFINITY) ? -1 : best_idx;
+            }
 
-        // The owner removes from own scores
-        for (int p = 0; p < NUM_PASSES; p++) {
-            if (tile * TILE + p * CANDS_PER_PASS + lane == best_idx)
-                my_scores[p] = -INFINITY;
+            // The owner removes from own scores
+            #pragma unroll
+            for (int p = 0; p < NUM_PASSES; p++) {
+                if (tile * TILE + p * CANDS_PER_PASS + lane == best_idx)
+                {
+                    my_scores[j][p] = -INFINITY;
+                }
+            }
         }
     }
 }
 
-//One block per query.
+//One block per query. This kernel reads any input and writes any output (so any stage can reuse it)
 __global__ void merge_topk_kernel(
-      const float* partial_scores,
-      const int* partial_indices,
-      float* topk_scores,
-      int* topk_indices,
-      int B, int num_tiles, int k
+    const float* in_scores,
+    const int* in_indices,
+    float* out_scores,
+    int* out_indices,
+    int num_lists, int lists_per_group, int k
 ) {
-    //This query's finalists
+    int g = blockIdx.x; //which group of lists (initally the group of one tile's top 10)
+    int q = blockIdx.y; //This block's query
+    int num_groups = gridDim.x; //how many groups this round 
+    int first = g * lists_per_group; //first list in this group
+    int n_lists = min(lists_per_group, num_lists - first); //last group may be smaller
+
     extern __shared__ unsigned char smem[];
-    int count = num_tiles * k;
+    int count = n_lists * k;
+
     float* s_scores  = (float*)smem; //The scores
     int* s_indices = (int*)(s_scores + count); //The indices
 
     __shared__ float warp_best[MERGE_WARPS];
     __shared__ int warp_pos[MERGE_WARPS];
 
-    int q = blockIdx.x; //This block's query
     int tid = threadIdx.x;
     int warp = tid / WARP_SIZE;
     int lane = tid % WARP_SIZE;
 
-    //Copy this query's finalists into the block's shared memory
-    //Neighboring reads are coalesced
+    //Points at this group's slice
+    const float* src_scores = in_scores + ((size_t)q * num_lists + first) * k; 
+    const int* src_indices = in_indices + ((size_t)q * num_lists + first) * k;
+
+    // Copy this query's finalists into the block's shared memory (every thread works together 
+    // to copy the block's scores into shared memory)
+    //Neighboring reads are coalesced 
     for (int i = tid; i < count; i += blockDim.x) {
-        int idx = partial_indices[q * count + i];
-        s_scores[i] = (idx < 0) ? -INFINITY : partial_scores[q * count + i];
+        int idx = src_indices[i];
+        s_scores[i] = (idx < 0) ? -INFINITY : src_scores[i];
         s_indices[i] = idx;
     }
     __syncthreads();
@@ -226,8 +268,9 @@ __global__ void merge_topk_kernel(
             // One thread records the winner, and then removes that score
             if (lane == 0) {
                 bool found = (best_pos >= 0 && best != -INFINITY);
-                topk_scores[q * k + r]  = best;
-                topk_indices[q * k + r] = found ? s_indices[best_pos] : -1;
+                int out = (q * num_groups + g) * k + r;
+                out_scores[out]  = best;
+                out_indices[out] = found ? s_indices[best_pos] : -1;
                 if (found) s_scores[best_pos] = -INFINITY;
             }
         }
@@ -251,8 +294,9 @@ int main(int argc, char** argv) {
     // configurations this version can't handle
     require(D <= MAX_DIM, "D must be <= MAX_DIM (128)");
     require(k <= TILE, "k must be <= TILE (256)");
-    require((size_t)num_tiles * k * (sizeof(float) + sizeof(int)) <= 48 * 1024,
-            "num_tiles * k finalists must fit in 48 KB of merge shared memory");
+    require(num_tiles <= 65535, "N must be <= ~16.7M (tiles are on grid dimension y)");
+
+    const int lists_per_group = (47 * 1024) / (k * (int)(sizeof(float) + sizeof(int)));
 
     printf("Tiled Fused CUDA Hard-Negative Mining\n");
 
@@ -320,6 +364,14 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc((void**)&d_candidate_labels, N * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_topk_indices, B * k * sizeof(int)));
 
+    const int stage1_groups = (num_tiles + lists_per_group - 1) / lists_per_group;
+    float* d_merge_scores[2];
+    int* d_merge_indices[2];
+    for (int b = 0; b < 2; b++) {
+        CUDA_CHECK(cudaMalloc((void**)&d_merge_scores[b], (size_t)B * stage1_groups * k * sizeof(float)));
+        CUDA_CHECK(cudaMalloc((void**)&d_merge_indices[b], (size_t)B * stage1_groups * k * sizeof(int)));
+    }
+
     // copy inputs from CPU to GPU
     CUDA_CHECK(cudaMemcpy(d_queries, h_queries.data(),
                           B * D * sizeof(float), cudaMemcpyHostToDevice));
@@ -334,11 +386,8 @@ int main(int argc, char** argv) {
                           N * sizeof(int), cudaMemcpyHostToDevice));
 
     // Kernel launch configurations
-    dim3 threads(QUERIES_PER_BLOCK * WARP_SIZE); //256 threads
+    dim3 threads(BLOCK_THREADS); //256 threads (QUERIES_PER_BLOCK * WARP_SIZE would now be 1024)
     dim3 blocks((B + QUERIES_PER_BLOCK - 1) / QUERIES_PER_BLOCK, num_tiles); // (query groups, tiles)
-
-    const int finalists_per_query = num_tiles * k;
-    const size_t merge_smem = finalists_per_query * (sizeof(float) + sizeof(int));
 
     // Execute both kernels
     auto run = [&]() {
@@ -353,13 +402,32 @@ int main(int argc, char** argv) {
         );
         CUDA_CHECK(cudaGetLastError());
     
-        merge_topk_kernel<<<B, MERGE_THREADS, merge_smem>>>(
-            d_partial_scores,
-            d_partial_indices,
-            d_topk_scores,
-            d_topk_indices,
-            B, num_tiles, k
-        );
+        int lists = num_tiles;
+        const float* src_scores = d_partial_scores;
+        const int* src_indices = d_partial_indices;
+        int buf = 0;
+        //Runs stages until one list per query is left. The last stage writes to the actual final output
+        while (true) {
+            int groups = (lists + lists_per_group - 1) / lists_per_group;
+            bool last = (groups == 1);
+            float* dst_scores = last ? d_topk_scores : d_merge_scores[buf];
+            int* dst_indices = last ? d_topk_indices : d_merge_indices[buf];
+            
+            //How much shared memory each block needs for its scores
+            size_t smem = (size_t)std::min(lists, lists_per_group) * k * (sizeof(float) + sizeof(int));
+
+            merge_topk_kernel<<<dim3(groups, B), MERGE_THREADS, smem>>>(
+                src_scores, src_indices, dst_scores, dst_indices,
+                lists, lists_per_group, k
+            );
+            CUDA_CHECK(cudaGetLastError());
+
+            if (last) break;
+            src_scores = dst_scores;   // this stage's output is the next stage's input
+            src_indices = dst_indices;
+            buf ^= 1;                  // switch to the other buffer
+            lists = groups;
+        }
         CUDA_CHECK(cudaGetLastError());
     };
 
@@ -502,6 +570,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_query_labels));
     CUDA_CHECK(cudaFree(d_candidate_labels));
     CUDA_CHECK(cudaFree(d_topk_indices));
+    for (int b = 0; b < 2; b++) {
+        CUDA_CHECK(cudaFree(d_merge_scores[b]));
+        CUDA_CHECK(cudaFree(d_merge_indices[b]));
+    }
 
     if (valid) {
         return 0;
