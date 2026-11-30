@@ -32,7 +32,7 @@
 } while (0)
 
 
-__global__ void tiled_fused_kernel(
+__global__ void __launch_bounds__(BLOCK_THREADS, 2) tiled_fused_kernel(
     const float* queries,
     const float* candidates,
     const int* query_labels,
@@ -44,7 +44,7 @@ __global__ void tiled_fused_kernel(
     __shared__ float Queries[QUERIES_PER_BLOCK][MAX_DIM]; // e.g. 8 queries x 128 dims
 
     //Holds the current pass's 32 candidates
-    __shared__ float Candidates[CANDS_PER_PASS][MAX_DIM + 1]; //+1 pad to avoid bank conflicts between threads
+    __shared__ float Candidates[CANDS_PER_PASS][MAX_DIM]; //no more padding
 
 
     int tid = threadIdx.x;
@@ -96,7 +96,8 @@ __global__ void tiled_fused_kernel(
         for (int j = 0; j < LOADS_PER_THREAD; j++) {
             int i = tid + j * BLOCK_THREADS;
             if (i < CANDS_PER_PASS * D) {
-                Candidates[i / D][i % D] = next[j];
+                //Done to avoid bank conflicts
+                Candidates[i / D][(i % D) ^ (i / D)] = next[j];
             }    
         }
         __syncthreads(); 
@@ -120,7 +121,8 @@ __global__ void tiled_fused_kernel(
         for (int j = 0; j < QUERIES_PER_WARP; j++) acc[j] = 0.0f;
 
         for (int d = 0; d < D; d++) {
-            float cv = Candidates[lane][d]; // read the candidate once
+            //Note that each lane reads a different candidate at the same dimension d (bank conflict)
+            float cv = Candidates[lane][d ^ lane]; // read the candidate once
             for (int j = 0; j < QUERIES_PER_WARP; j++)
             {
                 acc[j] += Queries[qRow + j][d] * cv; //use the candidate for all 4 queries
