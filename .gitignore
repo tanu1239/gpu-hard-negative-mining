@@ -15,3 +15,9 @@ build/
 
 # milestone report lives in our Google Doc
 milestone.md
+
+# downloaded embedding datasets (too large for git)
+*.hdf5
+
+# preprocessed datasets written by prep.py
+data/
