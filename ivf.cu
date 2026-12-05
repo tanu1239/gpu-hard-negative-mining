@@ -10,6 +10,7 @@
 
 #define SCAN_THREADS 256
 #define SCAN_WARPS (SCAN_THREADS / WARP_SIZE) // 8 warps
+#define CANDS_PER_WARP 4 // candidates each warp scores per loop iteration (loads in flight together)
 
 // One block per (chosen cluster j, query q): grid (nprobe, B). Remember nprobe = number of clusters IVF searchers through.
 // Scores every member of the cluster against the query, then keeps the top k.
@@ -25,7 +26,7 @@ __global__ void ivf_scan_kernel(
     int* partial_indices,
     int D, int nprobe, int k, int max_cluster
 ) {
-    extern __shared__ unsigned char smem[];
+    extern __shared__ __align__(16) unsigned char smem[]; // 16-byte aligned for float4 reads of s_query
     float* s_query = (float*)smem; // the query vector (128 numbers)
     float* s_scores = s_query + D; // one score per cluster member
     int* s_indices = (int*)(s_scores + max_cluster);  // each member's row number
@@ -36,9 +37,9 @@ __global__ void ivf_scan_kernel(
     int j = blockIdx.x; // which of this query's chosen clusters
     int q = blockIdx.y; // which query
     int tid = threadIdx.x;
-    int warp = tid / WARP_SIZE;
-    int lane = tid % WARP_SIZE;
-
+    int warp = tid / WARP_SIZE; // Each warp does 4 candidates at a time (but covers the entire query)
+    int lane = tid % WARP_SIZE; //32 lanes (one thread handles 4 query dimensions, but new 4 candidate numbers every time); multiples to 128 dimensions = 1 query vector per warp
+    // Note that each lane works on the same dimensions per candidate
     int cluster = probe_ids[q * nprobe + j];
     int start = offsets[cluster];
     int size = offsets[cluster + 1] - start;
@@ -49,25 +50,52 @@ __global__ void ivf_scan_kernel(
     }
     __syncthreads();
 
-    // Score every member, one warp per candidate (with lanes splitting the dimension), so a
-    // warp reads a candidate's row with consecutive (coalesced) loads, then sums the 32 
-    // partial dot products with shuffles.
-    for (int i = warp; i < size; i += SCAN_WARPS) {
-        int row = start + i;
-        const float* cand = candidates + (size_t)row * D;
-        float partial = 0.0f;
-        for (int d = lane; d < D; d += WARP_SIZE)
-        {
-            partial += s_query[d] * cand[d];
+    // Score every member. Each warp scores CANDS_PER_WARP candidates per iteration:
+    // warp 0 first takes candidates 0-3, then 32-35 ... Each lane covers 4 dimensions with one float4 load, 
+    // so a warp reads a whole 128 dim row in one coalesced instruction (all addresses sit next to each other). 
+    // All CANDS_PER_WARP loads are issued before any math, so they're in flight together instead of one at a time.
+
+    // each lane keeps its 4 query numbers (dimensions) in registers for the whole loop
+    const float4 q4 = (lane * 4 < D) ? reinterpret_cast<const float4*>(s_query)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+
+    for (int base = warp * CANDS_PER_WARP; base < size; base += SCAN_WARPS * CANDS_PER_WARP) {
+        // base = first of this warp's 4 candidates
+
+        // loads, for each warp's 4 candidates, this lane's four numbers
+        float4 c4[CANDS_PER_WARP];
+        #pragma unroll
+        for (int u = 0; u < CANDS_PER_WARP; u++) {
+            int i = base + u;
+            c4[u] = (i < size && lane * 4 < D) ? reinterpret_cast<const float4*>(candidates + (size_t)(start + i) * D)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
         }
-        for (int offset = 16; offset > 0; offset /= 2)
-        {
-            partial += __shfl_xor_sync(FULL_MASK, partial, offset);
+
+        // this lane's piece of each dot product
+        float partial[CANDS_PER_WARP];
+        #pragma unroll
+        for (int u = 0; u < CANDS_PER_WARP; u++) {
+            partial[u] = q4.x * c4[u].x + q4.y * c4[u].y + q4.z * c4[u].z + q4.w * c4[u].w;
         }
+
+        // add up the 32 lanes' pieces, for all the candidates at once
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2) {
+            #pragma unroll
+            for (int u = 0; u < CANDS_PER_WARP; u++) {
+                partial[u] += __shfl_xor_sync(FULL_MASK, partial[u], offset);
+            }
+        }
+
         if (lane == 0) {
-            // same-label candidates are not negatives
-            s_scores[i] = (candidate_labels[row] != qlabel) ? partial : -INFINITY;
-            s_indices[i] = row;
+            #pragma unroll
+            for (int u = 0; u < CANDS_PER_WARP; u++) {
+                int i = base + u;
+                if (i < size) {
+                    int row = start + i;
+                    // same-label candidates are not negatives
+                    s_scores[i] = (candidate_labels[row] != qlabel) ? partial[u] : -INFINITY;
+                    s_indices[i] = row;
+                }
+            }
         }
     }
     __syncthreads();
@@ -157,6 +185,7 @@ int main(int argc, char** argv) {
     // configurations this version can't handle
     require(C > 0, "ivf needs a clustered dataset (-f <directory written by prep.py>)");
     require(D <= MAX_DIM, "D must be <= MAX_DIM (128)");
+    require(D % 4 == 0, "D must be a multiple of 4 (the scan reads float4s)");
     require(k <= TILE, "k must be <= TILE (256)");
     require(nprobe <= C, "nprobe must be <= the number of clusters");
     require(nprobe <= TILE, "nprobe must be <= 256 (clusters are chosen with tiled_fused's top-k)");
