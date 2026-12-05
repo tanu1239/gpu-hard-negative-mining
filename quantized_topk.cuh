@@ -667,6 +667,23 @@ __global__ void sparse_screen_kernel(
     int group = lane / 4;
     int thread_in_group = lane % 4;
 
+    constexpr int MMA_STEPS = MAX_DIM / 16;
+
+    int query_frag0[MMA_STEPS];
+    int query_frag1[MMA_STEPS];
+
+    #pragma unroll
+    for (int step = 0; step < MMA_STEPS; step++) {
+
+        int dim = step * 4 + thread_in_group;
+
+        query_frag0[step] =
+            Q[mma_q + group][dim];
+
+        query_frag1[step] =
+            Q[mma_q + 8 + group][dim];
+    }
+
     // Query metadata remains in registers.
     float qs[2];
     float qe[2];
@@ -727,36 +744,40 @@ __global__ void sparse_screen_kernel(
         int acc10[2] = {0, 0};
         int acc11[2] = {0, 0};
 
-        // Reuse the working inline PTX MMA computation.
-        for (int d = 0; d < paddedD / 4; d += 4) {
+        // Reuse register-resident query fragments.
+        #pragma unroll
+        for (int step = 0; step < MMA_STEPS; step++) {
 
-            int dim = d + thread_in_group;
+            if (step * 16 < paddedD) {
 
-            int a0 = Q[mma_q + group][dim];
-            int a1 = Q[mma_q + 8 + group][dim];
+                int dim = step * 4 + thread_in_group;
 
-            int b0 = C[mma_c + group][dim];
-            int b1 = C[mma_c + 8 + group][dim];
+                int a0 = query_frag0[step];
+                int a1 = query_frag1[step];
 
-            mma_int8(
-                a0, b0,
-                acc00[0], acc00[1]
-            );
+                int b0 = C[mma_c + group][dim];
+                int b1 = C[mma_c + 8 + group][dim];
 
-            mma_int8(
-                a0, b1,
-                acc01[0], acc01[1]
-            );
+                mma_int8(
+                    a0, b0,
+                    acc00[0], acc00[1]
+                );
 
-            mma_int8(
-                a1, b0,
-                acc10[0], acc10[1]
-            );
+                mma_int8(
+                    a0, b1,
+                    acc01[0], acc01[1]
+                );
 
-            mma_int8(
-                a1, b1,
-                acc11[0], acc11[1]
-            );
+                mma_int8(
+                    a1, b0,
+                    acc10[0], acc10[1]
+                );
+
+                mma_int8(
+                    a1, b1,
+                    acc11[0], acc11[1]
+                );
+            }
         }
 
         // Apply pruning and aggregate survivors.
