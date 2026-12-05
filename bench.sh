@@ -39,7 +39,7 @@ else
         tiled_fused
         tiled_warp_bitonic
         tiled_bitonic_warp
-        ivf
+        ivf_naive
     )
 fi
 
