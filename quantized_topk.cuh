@@ -744,20 +744,37 @@ __global__ void sparse_screen_kernel(
         int acc10[2] = {0, 0};
         int acc11[2] = {0, 0};
 
-        // Reuse register-resident query fragments.
+        // Prefetch the first candidate fragments.
+        int b0 = C[mma_c + group][thread_in_group];
+        int b1 = C[mma_c + 8 + group][thread_in_group];
+
         #pragma unroll
         for (int step = 0; step < MMA_STEPS; step++) {
 
             if (step * 16 < paddedD) {
 
-                int dim = step * 4 + thread_in_group;
+                int next_b0 = 0;
+                int next_b1 = 0;
+
+                // Prefetch the next iteration's fragments.
+                if (step + 1 < MMA_STEPS &&
+                    (step + 1) * 16 < paddedD) {
+
+                    int next_dim =
+                        (step + 1) * 4 + thread_in_group;
+
+                    next_b0 =
+                        C[mma_c + group][next_dim];
+
+                    next_b1 =
+                        C[mma_c + 8 + group][next_dim];
+                }
 
                 int a0 = query_frag0[step];
                 int a1 = query_frag1[step];
 
-                int b0 = C[mma_c + group][dim];
-                int b1 = C[mma_c + 8 + group][dim];
-
+                // Compute using the current fragments while
+                // the next fragments are being loaded.
                 mma_int8(
                     a0, b0,
                     acc00[0], acc00[1]
@@ -777,9 +794,35 @@ __global__ void sparse_screen_kernel(
                     a1, b1,
                     acc11[0], acc11[1]
                 );
+
+                // Advance the register pipeline.
+                b0 = next_b0;
+                b1 = next_b1;
             }
         }
 
+        float cs_reg[4];
+        float ce_reg[4];
+        int cl_reg[4];
+        #pragma unroll
+        for (int cr = 0; cr < 2; cr++) {
+
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+
+                int slot = cr * 2 + e;
+
+                int cLocal =
+                    mma_c
+                    + cr * 8
+                    + thread_in_group * 2
+                    + e;
+
+                cs_reg[slot] = CScale[cLocal];
+                ce_reg[slot] = CError[cLocal];
+                cl_reg[slot] = CLabel[cLocal];
+            }
+        }
         // Apply pruning and aggregate survivors.
         #pragma unroll
         for (int qr = 0; qr < 2; qr++) {
@@ -815,14 +858,15 @@ __global__ void sparse_screen_kernel(
                         dot = acc10[e];
                     else
                         dot = acc11[e];
-
+                    
+                    int slot = cr * 2 + e;
                     bool keep = false;
 
                     if (q < B && c < N &&
-                        ql[qr] != CLabel[cLocal]) {
+                        ql[qr] != cl_reg[slot]) {
 
-                        float cs = CScale[cLocal];
-                        float ce = CError[cLocal];
+                        float cs = cs_reg[slot];
+                        float ce = ce_reg[slot];
 
                         float approx =
                             (float)dot * qs[qr] * cs;
