@@ -2,6 +2,7 @@
 
 #include "topk.cuh"
 #include <cstdint>
+#include <climits>
 
 __global__ void quantize_vectors(
     const float* vectors,
@@ -90,6 +91,9 @@ __global__ void extract_thresholds(
 #define TC_PASS_CANDS 64
 #define TC_PASSES (TILE / TC_PASS_CANDS)
 #define TC_PACKED_STRIDE 36
+#define SPARSE_CAPACITY 8192
+#define VERIFY_THREADS 256
+#define VERIFY_WARPS (VERIFY_THREADS / 32)
 
 __device__ __forceinline__
 void mma_int8(
@@ -572,6 +576,542 @@ __global__ void tiled_quantized_kernel(
                 my_scores[j][best_pos / WARP_SIZE] =
                     -INFINITY;
             }
+        }
+    }
+}
+
+__global__ void sparse_screen_kernel(
+    const int8_t* quant_queries,
+    const int8_t* quant_candidates,
+    const float* query_scales,
+    const float* candidate_scales,
+    const float* query_errors,
+    const float* candidate_errors,
+    const float* thresholds,
+    const int* query_labels,
+    const int* candidate_labels,
+    int* survivor_indices,
+    int* survivor_counts,
+    int B, int N, int D
+) {
+    __shared__ int Q[
+        QUERIES_PER_BLOCK
+    ][TC_PACKED_STRIDE];
+
+    __shared__ int C[
+        TC_PASS_CANDS
+    ][TC_PACKED_STRIDE];
+
+    __shared__ float QScale[QUERIES_PER_BLOCK];
+    __shared__ float QError[QUERIES_PER_BLOCK];
+    __shared__ float Threshold[QUERIES_PER_BLOCK];
+    __shared__ int QLabel[QUERIES_PER_BLOCK];
+
+    __shared__ float CScale[TC_PASS_CANDS];
+    __shared__ float CError[TC_PASS_CANDS];
+    __shared__ int CLabel[TC_PASS_CANDS];
+
+    int tid = threadIdx.x;
+    int warp = tid / WARP_SIZE;
+    int lane = tid % WARP_SIZE;
+
+    int tile = blockIdx.y;
+    int qBase = blockIdx.x * QUERIES_PER_BLOCK;
+
+    int packedD = D / 4;
+    int paddedD = ((D + 15) / 16) * 16;
+
+    const int* packed_queries =
+        reinterpret_cast<const int*>(quant_queries);
+
+    const int* packed_candidates =
+        reinterpret_cast<const int*>(quant_candidates);
+
+    // Load queries once per block.
+    for (int i = tid;
+         i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
+         i += blockDim.x) {
+
+        int row = i / TC_PACKED_STRIDE;
+        int d = i % TC_PACKED_STRIDE;
+        int q = qBase + row;
+
+        Q[row][d] =
+            (q < B && d < packedD)
+            ? packed_queries[(size_t)q * packedD + d]
+            : 0;
+    }
+
+    if (tid < QUERIES_PER_BLOCK) {
+
+        int q = qBase + tid;
+
+        QScale[tid] =
+            q < B ? query_scales[q] : 0.0f;
+
+        QError[tid] =
+            q < B ? query_errors[q] : 0.0f;
+
+        Threshold[tid] =
+            q < B ? thresholds[q] : INFINITY;
+
+        QLabel[tid] =
+            q < B ? query_labels[q] : -1;
+    }
+
+    __syncthreads();
+
+    int mma_q = (warp / 4) * 16;
+    int mma_c = (warp % 4) * 16;
+
+    int group = lane / 4;
+    int thread_in_group = lane % 4;
+
+    // Query metadata remains in registers.
+    float qs[2];
+    float qe[2];
+    float tau[2];
+    int ql[2];
+
+    #pragma unroll
+    for (int qr = 0; qr < 2; qr++) {
+
+        int row = mma_q + qr * 8 + group;
+
+        qs[qr] = QScale[row];
+        qe[qr] = QError[row];
+        tau[qr] = Threshold[row];
+        ql[qr] = QLabel[row];
+    }
+
+    for (int pass = 0; pass < TC_PASSES; pass++) {
+
+        int cBase =
+            tile * TILE + pass * TC_PASS_CANDS;
+
+        // Cooperatively load candidates.
+        for (int i = tid;
+             i < TC_PASS_CANDS * TC_PACKED_STRIDE;
+             i += blockDim.x) {
+
+            int row = i / TC_PACKED_STRIDE;
+            int d = i % TC_PACKED_STRIDE;
+            int c = cBase + row;
+
+            C[row][d] =
+                (c < N && d < packedD)
+                ? packed_candidates[
+                    (size_t)c * packedD + d
+                  ]
+                : 0;
+        }
+
+        if (tid < TC_PASS_CANDS) {
+
+            int c = cBase + tid;
+
+            CScale[tid] =
+                c < N ? candidate_scales[c] : 0.0f;
+
+            CError[tid] =
+                c < N ? candidate_errors[c] : 0.0f;
+
+            CLabel[tid] =
+                c < N ? candidate_labels[c] : -1;
+        }
+
+        __syncthreads();
+
+        int acc00[2] = {0, 0};
+        int acc01[2] = {0, 0};
+        int acc10[2] = {0, 0};
+        int acc11[2] = {0, 0};
+
+        // Reuse the working inline PTX MMA computation.
+        for (int d = 0; d < paddedD / 4; d += 4) {
+
+            int dim = d + thread_in_group;
+
+            int a0 = Q[mma_q + group][dim];
+            int a1 = Q[mma_q + 8 + group][dim];
+
+            int b0 = C[mma_c + group][dim];
+            int b1 = C[mma_c + 8 + group][dim];
+
+            mma_int8(
+                a0, b0,
+                acc00[0], acc00[1]
+            );
+
+            mma_int8(
+                a0, b1,
+                acc01[0], acc01[1]
+            );
+
+            mma_int8(
+                a1, b0,
+                acc10[0], acc10[1]
+            );
+
+            mma_int8(
+                a1, b1,
+                acc11[0], acc11[1]
+            );
+        }
+
+        // Apply pruning directly to accumulator registers.
+        #pragma unroll
+        for (int qr = 0; qr < 2; qr++) {
+
+            int qLocal = mma_q + qr * 8 + group;
+            int q = qBase + qLocal;
+
+            #pragma unroll
+            for (int cr = 0; cr < 2; cr++) {
+
+                #pragma unroll
+                for (int e = 0; e < 2; e++) {
+
+                    int cLocal =
+                        mma_c
+                        + cr * 8
+                        + thread_in_group * 2
+                        + e;
+
+                    int c = cBase + cLocal;
+
+                    int dot;
+
+                    if (qr == 0 && cr == 0)
+                        dot = acc00[e];
+                    else if (qr == 0 && cr == 1)
+                        dot = acc01[e];
+                    else if (qr == 1 && cr == 0)
+                        dot = acc10[e];
+                    else
+                        dot = acc11[e];
+
+                    bool keep = false;
+
+                    if (q < B && c < N &&
+                        ql[qr] != CLabel[cLocal]) {
+
+                        float cs = CScale[cLocal];
+                        float ce = CError[cLocal];
+
+                        float approx =
+                            (float)dot * qs[qr] * cs;
+
+                        float upper_bound =
+                            approx
+                            + qe[qr]
+                            + ce
+                            + qe[qr] * ce
+                            + 1e-5f;
+
+                        keep = upper_bound >= tau[qr];
+                    }
+
+                    // Compact surviving pairs.
+                    unsigned int mask =
+                        __ballot_sync(FULL_MASK, keep);
+
+                    // Four consecutive lanes own
+                    // candidates for the same query.
+                    unsigned int group_mask =
+                        (mask >> (group * 4)) & 0xFu;
+
+                    if (group_mask != 0) {
+
+                        int count = __popc(group_mask);
+                        int leader = __ffs(group_mask) - 1;
+
+                        int base = 0;
+
+                        // One atomic operation per
+                        // surviving four-lane group.
+                        if (thread_in_group == leader) {
+
+                            base = atomicAdd(
+                                &survivor_counts[q],
+                                count
+                            );
+                        }
+
+                        base = __shfl_sync(
+                            0xFu << (group * 4),
+                            base,
+                            leader,
+                            4
+                        );
+
+                        if (keep) {
+
+                            unsigned int lower =
+                                (1u << thread_in_group) - 1;
+
+                            int rank =
+                                __popc(group_mask & lower);
+
+                            int pos = base + rank;
+
+                            // Count every survivor,
+                            // but never write out of bounds.
+                            if (pos < SPARSE_CAPACITY) {
+
+                                survivor_indices[
+                                    (size_t)q *
+                                    SPARSE_CAPACITY + pos
+                                ] = c;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+}
+
+__global__ void sparse_verify_kernel(
+    const float* queries,
+    const float* candidates,
+    const int* survivor_indices,
+    const int* survivor_counts,
+    float* survivor_scores,
+    int B, int D
+) {
+    int q = blockIdx.y;
+
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+
+    int count = survivor_counts[q];
+
+    // Overflow queries will use the fallback.
+    if (count > SPARSE_CAPACITY) return;
+
+    const float* qptr =
+        queries + (size_t)q * D;
+
+    size_t base =
+        (size_t)q * SPARSE_CAPACITY;
+
+    int first =
+        blockIdx.x * VERIFY_WARPS + warp;
+
+    int stride =
+        gridDim.x * VERIFY_WARPS;
+
+    // Each warp verifies one surviving pair at a time.
+    for (int i = first; i < count; i += stride) {
+
+        int c = 0;
+
+        if (lane == 0) {
+            c = survivor_indices[base + i];
+        }
+
+        c = __shfl_sync(FULL_MASK, c, 0);
+
+        const float* cptr =
+            candidates + (size_t)c * D;
+
+        float score = 0.0f;
+
+        for (int d = lane; d < D; d += 32) {
+
+            score = fmaf(
+                qptr[d],
+                cptr[d],
+                score
+            );
+        }
+
+        // Warp-level dot-product reduction.
+        for (int offset = 16;
+             offset > 0;
+             offset /= 2) {
+
+            score += __shfl_xor_sync(
+                FULL_MASK,
+                score,
+                offset
+            );
+        }
+
+        if (lane == 0) {
+            survivor_scores[base + i] = score;
+        }
+    }
+}
+
+__global__ void sparse_topk_kernel(
+    float* survivor_scores,
+    const int* survivor_indices,
+    const int* survivor_counts,
+    float* out_scores,
+    int* out_indices,
+    int k
+) {
+    __shared__ float WarpBest[8];
+    __shared__ int WarpPos[8];
+    __shared__ int WarpIndex[8];
+
+    __shared__ int WinnerPos;
+
+    int q = blockIdx.x;
+    int tid = threadIdx.x;
+    int warp = tid / 32;
+    int lane = tid % 32;
+
+    int count = survivor_counts[q];
+
+    if (count > SPARSE_CAPACITY) return;
+
+    size_t base =
+        (size_t)q * SPARSE_CAPACITY;
+
+    size_t out_base = (size_t)q * k;
+
+    for (int r = 0; r < k; r++) {
+
+        float best = -INFINITY;
+        int best_pos = -1;
+        int best_index = INT_MAX;
+
+        // Search only the compact survivor list.
+        for (int i = tid; i < count; i += blockDim.x) {
+
+            float s = survivor_scores[base + i];
+            int index = survivor_indices[base + i];
+
+            if (s > best ||
+                (s == best &&
+                 s != -INFINITY &&
+                 index < best_index)) {
+
+                best = s;
+                best_pos = i;
+                best_index = index;
+            }
+        }
+
+        // Warp-level reduction.
+        for (int offset = 16;
+             offset > 0;
+             offset /= 2) {
+
+            float other = __shfl_xor_sync(
+                FULL_MASK, best, offset
+            );
+
+            int other_pos = __shfl_xor_sync(
+                FULL_MASK, best_pos, offset
+            );
+
+            int other_index = __shfl_xor_sync(
+                FULL_MASK, best_index, offset
+            );
+
+            if (other > best ||
+                (other == best &&
+                 other_index < best_index)) {
+
+                best = other;
+                best_pos = other_pos;
+                best_index = other_index;
+            }
+        }
+
+        if (lane == 0) {
+
+            WarpBest[warp] = best;
+            WarpPos[warp] = best_pos;
+            WarpIndex[warp] = best_index;
+        }
+
+        __syncthreads();
+
+        // First warp reduces the eight warp winners.
+        if (warp == 0) {
+
+            best =
+                lane < 8
+                ? WarpBest[lane]
+                : -INFINITY;
+
+            best_pos =
+                lane < 8
+                ? WarpPos[lane]
+                : -1;
+
+            best_index =
+                lane < 8
+                ? WarpIndex[lane]
+                : INT_MAX;
+
+            for (int offset = 16;
+                 offset > 0;
+                 offset /= 2) {
+
+                float other = __shfl_xor_sync(
+                    FULL_MASK, best, offset
+                );
+
+                int other_pos = __shfl_xor_sync(
+                    FULL_MASK, best_pos, offset
+                );
+
+                int other_index = __shfl_xor_sync(
+                    FULL_MASK, best_index, offset
+                );
+
+                if (other > best ||
+                    (other == best &&
+                     other_index < best_index)) {
+
+                    best = other;
+                    best_pos = other_pos;
+                    best_index = other_index;
+                }
+            }
+
+            if (lane == 0) {
+
+                WinnerPos = best_pos;
+
+                out_scores[out_base + r] = best;
+
+                out_indices[out_base + r] =
+                    best_pos >= 0 ? best_index : -1;
+
+                if (best_pos >= 0) {
+
+                    survivor_scores[base + best_pos] =
+                        -INFINITY;
+                }
+            }
+        }
+
+        __syncthreads();
+
+        // No remaining valid candidates.
+        if (WinnerPos < 0) {
+
+            if (tid == 0) {
+
+                for (int t = r + 1; t < k; t++) {
+
+                    out_scores[out_base + t] =
+                        -INFINITY;
+
+                    out_indices[out_base + t] = -1;
+                }
+            }
+
+            break;
         }
     }
 }

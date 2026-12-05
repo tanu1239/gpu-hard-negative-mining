@@ -345,6 +345,10 @@ int main(int argc, char** argv) {
     // step 3 workspace: merge nprobe lists per query
     MergeBuffers final_merge = alloc_merge_buffers(B, nprobe, k);
     FusedTopk quant_work = alloc_fused_topk(B, N, D, k);
+    int* d_survivor_indices;
+    int* d_survivor_counts;
+    float* d_survivor_scores;
+    std::vector<int> h_survivor_counts(B);
     float* d_exact_scores;
     int* d_exact_indices;
 
@@ -356,6 +360,21 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc(
         (void**)&d_exact_indices,
         (size_t)B * k * sizeof(int)
+    ));
+
+    CUDA_CHECK(cudaMalloc(
+        (void**)&d_survivor_indices,
+        (size_t)B * SPARSE_CAPACITY * sizeof(int)
+    ));
+
+    CUDA_CHECK(cudaMalloc(
+        (void**)&d_survivor_counts,
+        B * sizeof(int)
+    ));
+
+    CUDA_CHECK(cudaMalloc(
+        (void**)&d_survivor_scores,
+        (size_t)B * SPARSE_CAPACITY * sizeof(float)
     ));
 
     // copy inputs from CPU to GPU
@@ -457,6 +476,103 @@ int main(int argc, char** argv) {
             d_exact_indices
         );
     };
+    auto sparse_screen = [&]() {
+
+        CUDA_CHECK(cudaMemsetAsync(
+            d_survivor_counts,
+            0,
+            B * sizeof(int)
+        ));
+    
+        dim3 blocks(
+            (B + QUERIES_PER_BLOCK - 1)
+                / QUERIES_PER_BLOCK,
+            quant_work.num_tiles
+        );
+    
+        sparse_screen_kernel<<<blocks, BLOCK_THREADS>>>(
+            d_quant_queries,
+            d_quant_candidates,
+            d_query_scales,
+            d_candidate_scales,
+            d_query_errors,
+            d_candidate_errors,
+            d_thresholds,
+            d_query_labels,
+            d_candidate_labels,
+            d_survivor_indices,
+            d_survivor_counts,
+            B,
+            N,
+            D
+        );
+    
+        CUDA_CHECK(cudaGetLastError());
+    };
+    
+    auto sparse_verify = [&]() {
+    
+        dim3 blocks(8, B);
+    
+        sparse_verify_kernel<<<blocks, VERIFY_THREADS>>>(
+            d_queries,
+            d_candidates,
+            d_survivor_indices,
+            d_survivor_counts,
+            d_survivor_scores,
+            B,
+            D
+        );
+    
+        CUDA_CHECK(cudaGetLastError());
+    };
+    
+    auto sparse_topk = [&]() {
+    
+        sparse_topk_kernel<<<B, 256>>>(
+            d_survivor_scores,
+            d_survivor_indices,
+            d_survivor_counts,
+            d_exact_scores,
+            d_exact_indices,
+            k
+        );
+    
+        CUDA_CHECK(cudaGetLastError());
+    };
+    auto sparse_pipeline = [&]() {
+
+        sparse_screen();
+    
+        CUDA_CHECK(cudaMemcpy(
+            h_survivor_counts.data(),
+            d_survivor_counts,
+            B * sizeof(int),
+            cudaMemcpyDeviceToHost
+        ));
+    
+        bool overflow = false;
+    
+        for (int count : h_survivor_counts) {
+    
+            if (count > SPARSE_CAPACITY) {
+                overflow = true;
+                break;
+            }
+        }
+    
+        if (overflow) {
+    
+            // Existing exact implementation.
+            quantized_scan();
+            quantized_merge();
+    
+        } else {
+    
+            sparse_verify();
+            sparse_topk();
+        }
+    };
     auto run = [&]() {
         choose_clusters();
         group();
@@ -487,8 +603,7 @@ int main(int argc, char** argv) {
 
         CUDA_CHECK(cudaGetLastError());
 
-        quantized_scan();
-        quantized_merge();
+        sparse_pipeline();
     };
 
     // Warm-up
@@ -502,59 +617,85 @@ int main(int argc, char** argv) {
     float group_ms = time_ms(group, iterations);
     float scan_ms = time_ms(scan, iterations);
     float merge_ms = time_ms(merge, iterations);
-    float quant_scan_ms = time_ms(quantized_scan, iterations);
-    float quant_merge_ms = time_ms(quantized_merge, iterations);
+    float sparse_screen_ms = time_ms(sparse_screen, iterations);
+
+    float sparse_verify_ms = time_ms(sparse_verify, iterations);
+
+    // sparse_topk modifies survivor_scores,
+    // so restore scores before every top-k run.
+    float verify_topk_ms = time_ms([&]() {
+
+        sparse_verify();
+        sparse_topk();
+
+    }, iterations);
+
+    float sparse_topk_ms = verify_topk_ms - sparse_verify_ms;
+
+    float sparse_pipeline_ms = time_ms(sparse_pipeline, iterations);
 
     printf("B=%d N=%d D=%d k=%d C=%d nprobe=%d (largest cluster %d, %d queries per scan pass)\n",
            B, N, D, k, C, nprobe, max_cluster, qpb);
     printf("Average latency: %.4f ms\n", total_ms);
     printf("  choose clusters %.4f ms | group %.4f ms | scan %.4f ms | merge %.4f ms\n",
            choose_ms, group_ms, scan_ms, merge_ms);
-    printf("  Quantized scan: %.4f ms\n", quant_scan_ms);
-    printf("  Quantized merge: %.4f ms\n", quant_merge_ms);
-    unsigned long long* d_survivor_count;
-
-    CUDA_CHECK(cudaMalloc(
-        (void**)&d_survivor_count,
-        sizeof(unsigned long long)
-    ));
-
-    CUDA_CHECK(cudaMemset(
-        d_survivor_count,
-        0,
-        sizeof(unsigned long long)
-    ));
-
-    quantized_scan(d_survivor_count);
-
-    unsigned long long h_survivor_count = 0;
-
+    printf("  Sparse screening: %.4f ms\n", sparse_screen_ms);
+    printf("  Sparse verification: %.4f ms\n", sparse_verify_ms);
+    printf("  Sparse top-k (estimated): %.4f ms\n", sparse_topk_ms);
+    printf("  Sparse pipeline: %.4f ms\n", sparse_pipeline_ms);
     CUDA_CHECK(cudaMemcpy(
-        &h_survivor_count,
-        d_survivor_count,
-        sizeof(unsigned long long),
+        h_survivor_counts.data(),
+        d_survivor_counts,
+        B * sizeof(int),
         cudaMemcpyDeviceToHost
     ));
-
+    
+    unsigned long long h_survivor_count = 0;
+    int max_survivors = 0;
+    int overflow_queries = 0;
+    
+    for (int count : h_survivor_counts) {
+    
+        h_survivor_count += count;
+    
+        max_survivors =
+            std::max(max_survivors, count);
+    
+        if (count > SPARSE_CAPACITY) {
+            overflow_queries++;
+        }
+    }
+    
     unsigned long long total_pairs =
         (unsigned long long)B * N;
-
+    
     double survivor_rate =
         (double)h_survivor_count / total_pairs;
-
-    printf("Total query-candidate pairs: %llu\n",
-        total_pairs);
-
-    printf("FP32 verifications: %llu\n",
-        h_survivor_count);
-
-    printf("Survivor rate: %.6f%%\n",
-        100.0 * survivor_rate);
-
-    printf("Pairs avoiding FP32 verification: %.6f%%\n",
-        100.0 * (1.0 - survivor_rate));
-
-    CUDA_CHECK(cudaFree(d_survivor_count));
+    
+    printf(
+        "Total query-candidate pairs: %llu\n",
+        total_pairs
+    );
+    
+    printf(
+        "Surviving pairs: %llu\n",
+        h_survivor_count
+    );
+    
+    printf(
+        "Survivor rate: %.6f%%\n",
+        survivor_rate * 100.0
+    );
+    
+    printf(
+        "Maximum survivors per query: %d\n",
+        max_survivors
+    );
+    
+    printf(
+        "Overflow queries: %d\n",
+        overflow_queries
+    );
 
     // Copy outputs to CPU
     std::vector<float> h_scores((size_t)B * k);
@@ -687,6 +828,9 @@ int main(int argc, char** argv) {
     free_fused_topk(quant_work);
     CUDA_CHECK(cudaFree(d_exact_scores));
     CUDA_CHECK(cudaFree(d_exact_indices));
+    CUDA_CHECK(cudaFree(d_survivor_indices));
+    CUDA_CHECK(cudaFree(d_survivor_counts));
+    CUDA_CHECK(cudaFree(d_survivor_scores));
 
     return (valid && scores_ok) ? 0 : 1;
 }
