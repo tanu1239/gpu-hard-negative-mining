@@ -344,7 +344,7 @@ int main(int argc, char** argv) {
     FusedTopk probe_work = alloc_fused_topk(B, C, D, nprobe);
     // step 3 workspace: merge nprobe lists per query
     MergeBuffers final_merge = alloc_merge_buffers(B, nprobe, k);
-    FusedTopk quant_work = alloc_fused_topk(B, N, D, k);
+    const int quant_num_tiles = (N + TILE - 1) / TILE;
     int* d_survivor_indices;
     int* d_survivor_counts;
     float* d_survivor_scores;
@@ -431,51 +431,6 @@ int main(int argc, char** argv) {
         merge_lists(d_scan_scores, d_scan_indices, B, nprobe, k, final_merge,
                     d_topk_scores, d_topk_indices);
     };
-    auto quantized_scan = [&](unsigned long long* survivor_count = nullptr) {
-
-        dim3 blocks(
-            (B + QUERIES_PER_BLOCK - 1) / QUERIES_PER_BLOCK,
-            quant_work.num_tiles
-        );
-    
-        tiled_quantized_kernel<<<blocks, BLOCK_THREADS>>>(
-            d_queries,
-            d_candidates,
-            d_quant_queries,
-            d_quant_candidates,
-            d_query_scales,
-            d_candidate_scales,
-            d_query_errors,
-            d_candidate_errors,
-            d_thresholds,
-            d_query_labels,
-            d_candidate_labels,
-            quant_work.partial_scores,
-            quant_work.partial_indices,
-            B,
-            N,
-            D,
-            k,
-            quant_work.num_tiles,
-            survivor_count
-        );
-    
-        CUDA_CHECK(cudaGetLastError());
-    };
-    
-    auto quantized_merge = [&]() {
-    
-        merge_lists(
-            quant_work.partial_scores,
-            quant_work.partial_indices,
-            B,
-            quant_work.num_tiles,
-            k,
-            quant_work.merge,
-            d_exact_scores,
-            d_exact_indices
-        );
-    };
     auto sparse_screen = [&]() {
 
         CUDA_CHECK(cudaMemsetAsync(
@@ -487,7 +442,7 @@ int main(int argc, char** argv) {
         dim3 blocks(
             (B + QUERIES_PER_BLOCK - 1)
                 / QUERIES_PER_BLOCK,
-            quant_work.num_tiles
+            quant_num_tiles
         );
     
         sparse_screen_kernel<<<blocks, BLOCK_THREADS>>>(
@@ -541,37 +496,26 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaGetLastError());
     };
     auto sparse_pipeline = [&]() {
-
         sparse_screen();
-    
-        CUDA_CHECK(cudaMemcpy(
-            h_survivor_counts.data(),
+
+        sparse_verify();
+
+        sparse_topk();
+
+        overflow_fallback_kernel<<<B, BLOCK_THREADS>>>(
+            d_queries,
+            d_candidates,
+            d_query_labels,
+            d_candidate_labels,
             d_survivor_counts,
-            B * sizeof(int),
-            cudaMemcpyDeviceToHost
-        ));
-    
-        bool overflow = false;
-    
-        for (int count : h_survivor_counts) {
-    
-            if (count > SPARSE_CAPACITY) {
-                overflow = true;
-                break;
-            }
-        }
-    
-        if (overflow) {
-    
-            // Existing exact implementation.
-            quantized_scan();
-            quantized_merge();
-    
-        } else {
-    
-            sparse_verify();
-            sparse_topk();
-        }
+            d_exact_scores,
+            d_exact_indices,
+            N,
+            D,
+            k
+        );
+
+        CUDA_CHECK(cudaGetLastError());
     };
     auto run = [&]() {
         choose_clusters();
@@ -825,7 +769,6 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_candidate_errors));
     CUDA_CHECK(cudaFree(d_query_errors));
     CUDA_CHECK(cudaFree(d_thresholds));
-    free_fused_topk(quant_work);
     CUDA_CHECK(cudaFree(d_exact_scores));
     CUDA_CHECK(cudaFree(d_exact_indices));
     CUDA_CHECK(cudaFree(d_survivor_indices));

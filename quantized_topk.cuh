@@ -759,13 +759,17 @@ __global__ void sparse_screen_kernel(
             );
         }
 
-        // Apply pruning directly to accumulator registers.
+        // Apply pruning and aggregate survivors.
         #pragma unroll
         for (int qr = 0; qr < 2; qr++) {
 
             int qLocal = mma_q + qr * 8 + group;
             int q = qBase + qLocal;
 
+            unsigned int keep_bits = 0;
+
+            // First calculate all four pruning decisions
+            // for this lane and query.
             #pragma unroll
             for (int cr = 0; cr < 2; cr++) {
 
@@ -812,60 +816,91 @@ __global__ void sparse_screen_kernel(
                         keep = upper_bound >= tau[qr];
                     }
 
-                    // Compact surviving pairs.
-                    unsigned int mask =
-                        __ballot_sync(FULL_MASK, keep);
-
-                    // Four consecutive lanes own
-                    // candidates for the same query.
-                    unsigned int group_mask =
-                        (mask >> (group * 4)) & 0xFu;
-
-                    if (group_mask != 0) {
-
-                        int count = __popc(group_mask);
-                        int leader = __ffs(group_mask) - 1;
-
-                        int base = 0;
-
-                        // One atomic operation per
-                        // surviving four-lane group.
-                        if (thread_in_group == leader) {
-
-                            base = atomicAdd(
-                                &survivor_counts[q],
-                                count
-                            );
-                        }
-
-                        base = __shfl_sync(
-                            0xFu << (group * 4),
-                            base,
-                            leader,
-                            4
-                        );
-
-                        if (keep) {
-
-                            unsigned int lower =
-                                (1u << thread_in_group) - 1;
-
-                            int rank =
-                                __popc(group_mask & lower);
-
-                            int pos = base + rank;
-
-                            // Count every survivor,
-                            // but never write out of bounds.
-                            if (pos < SPARSE_CAPACITY) {
-
-                                survivor_indices[
-                                    (size_t)q *
-                                    SPARSE_CAPACITY + pos
-                                ] = c;
-                            }
-                        }
+                    if (keep) {
+                        keep_bits |= 1u << (cr * 2 + e);
                     }
+                }
+            }
+
+            // Only one ballot per query fragment.
+            unsigned int active =
+                __ballot_sync(FULL_MASK, keep_bits != 0);
+
+            unsigned int group_mask =
+                0xFu << (group * 4);
+
+            if ((active & group_mask) != 0) {
+
+                int local_count = __popc(keep_bits);
+
+                // Inclusive prefix sum across four lanes.
+                int prefix = local_count;
+
+                int other = __shfl_up_sync(
+                    group_mask, prefix, 1, 4
+                );
+
+                if (thread_in_group >= 1) {
+                    prefix += other;
+                }
+
+                other = __shfl_up_sync(
+                    group_mask, prefix, 2, 4
+                );
+
+                if (thread_in_group >= 2) {
+                    prefix += other;
+                }
+
+                // Lane 3 contains the total survivor count.
+                int total = __shfl_sync(
+                    group_mask, prefix, 3, 4
+                );
+
+                int base = 0;
+
+                // One atomic allocation for all survivors
+                // belonging to this query fragment.
+                if (thread_in_group == 0) {
+
+                    base = atomicAdd(
+                        &survivor_counts[q],
+                        total
+                    );
+                }
+
+                base = __shfl_sync(
+                    group_mask, base, 0, 4
+                );
+
+                // Convert inclusive to exclusive prefix.
+                int pos = base + prefix - local_count;
+
+                // Write only surviving candidates.
+                while (keep_bits != 0) {
+
+                    int bit = __ffs(keep_bits) - 1;
+
+                    int cr = bit / 2;
+                    int e = bit % 2;
+
+                    int cLocal =
+                        mma_c
+                        + cr * 8
+                        + thread_in_group * 2
+                        + e;
+
+                    if (pos < SPARSE_CAPACITY) {
+
+                        survivor_indices[
+                            (size_t)q *
+                            SPARSE_CAPACITY + pos
+                        ] = cBase + cLocal;
+                    }
+
+                    pos++;
+
+                    keep_bits &= keep_bits - 1;
                 }
             }
         }
@@ -1113,5 +1148,131 @@ __global__ void sparse_topk_kernel(
 
             break;
         }
+    }
+}
+
+__global__ void overflow_fallback_kernel(
+    const float* queries,
+    const float* candidates,
+    const int* query_labels,
+    const int* candidate_labels,
+    const int* survivor_counts,
+    float* out_scores,
+    int* out_indices,
+    int N, int D, int k
+) {
+    int q = blockIdx.x;
+
+    // Normal queries require no fallback work.
+    if (survivor_counts[q] <= SPARSE_CAPACITY)
+        return;
+
+    __shared__ float Q[MAX_DIM];
+
+    __shared__ float BestScores[TILE];
+    __shared__ int BestIndices[TILE];
+
+    __shared__ float BatchScores[BLOCK_THREADS];
+
+    int tid = threadIdx.x;
+
+    const float* qptr =
+        queries + (size_t)q * D;
+
+    int qlabel = query_labels[q];
+
+    // Cache the query.
+    for (int d = tid; d < D; d += blockDim.x) {
+        Q[d] = qptr[d];
+    }
+
+    // Initialize running top-k.
+    if (tid < k) {
+        BestScores[tid] = -INFINITY;
+        BestIndices[tid] = -1;
+    }
+
+    __syncthreads();
+
+    // Process candidates in batches.
+    for (int base = 0; base < N;
+         base += blockDim.x) {
+
+        int c = base + tid;
+
+        float score = -INFINITY;
+
+        if (c < N &&
+            candidate_labels[c] != qlabel) {
+
+            const float* cptr =
+                candidates + (size_t)c * D;
+
+            score = 0.0f;
+
+            for (int d = 0; d < D; d++) {
+                score = fmaf(Q[d], cptr[d], score);
+            }
+        }
+
+        BatchScores[tid] = score;
+
+        __syncthreads();
+
+        // Update running top-k.
+        if (tid == 0) {
+
+            int count = min(
+                (int)blockDim.x,
+                N - base
+            );
+
+            for (int i = 0; i < count; i++) {
+
+                float s = BatchScores[i];
+                int index = base + i;
+
+                if (s == -INFINITY)
+                    continue;
+
+                if (s < BestScores[k - 1])
+                    continue;
+
+                if (s == BestScores[k - 1] &&
+                    BestIndices[k - 1] >= 0 &&
+                    index >= BestIndices[k - 1])
+                    continue;
+
+                int pos = k - 1;
+
+                while (pos > 0 &&
+                    (s > BestScores[pos - 1] ||
+                     (s == BestScores[pos - 1] &&
+                      index < BestIndices[pos - 1]))) {
+
+                    BestScores[pos] =
+                        BestScores[pos - 1];
+
+                    BestIndices[pos] =
+                        BestIndices[pos - 1];
+
+                    pos--;
+                }
+
+                BestScores[pos] = s;
+                BestIndices[pos] = index;
+            }
+        }
+
+        __syncthreads();
+    }
+
+    if (tid < k) {
+
+        out_scores[(size_t)q * k + tid] =
+            BestScores[tid];
+
+        out_indices[(size_t)q * k + tid] =
+            BestIndices[tid];
     }
 }
