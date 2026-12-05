@@ -11,143 +11,214 @@
 #define SCAN_THREADS 256
 #define SCAN_WARPS (SCAN_THREADS / WARP_SIZE) // 8 warps
 #define CANDS_PER_WARP 4 // candidates each warp scores per loop iteration (loads in flight together)
+#define QUERIES_PER_PASS 4 // most queries a scan block holds in shared memory at once
+#define PREFIX_THREADS 1024 // how many threads the prefix sum kernel uses 
 
-// One block per (chosen cluster j, query q): grid (nprobe, B). Remember nprobe = number of clusters IVF searchers through.
-// Scores every member of the cluster against the query, then keeps the top k.
-// Output list (q * nprobe + j) holds k (score, candidate row) pairs, best first
+//Takes in probe_ids which contains the clusters each query choose
+ __global__ void count_kernel(const int* probe_ids, int* counts, int num_slots) {
+      int slot = blockIdx.x * blockDim.x + threadIdx.x;
+      //we have one thread per (query, cluster) pair
+      if (slot < num_slots) {
+        atomicAdd(&counts[probe_ids[slot]], 1); //looks up which cluster the slot choses and adds 1
+      }
+      // counts[c] = how many queries chose cluster c 
+  }
+
+//One block of PREFIX_THREADS threads. This turns counts in starting positions.
+// Gives each cluster its own section of list. A cluster's section starts after all the 
+// earlier cluster's section
+__global__ void prefix_sum_kernel(const int* counts, int* starts, int* cursor, int C) {
+    __shared__ int s_sum[PREFIX_THREADS];
+    int tid = threadIdx.x;
+    int per = (C + PREFIX_THREADS - 1) / PREFIX_THREADS;  // clusters per thread (4096/1024 = 4)
+    int lo = min(tid * per, C);
+    int hi = min(lo + per, C);
+
+    // Each thread adds up its own clusters
+    int sum = 0;
+    for (int c = lo; c < hi; c++) {
+        sum += counts[c];
+    }
+    s_sum[tid] = sum;
+    __syncthreads();
+
+    // running totals of the 1024 thread sums (each round, we round the value off values back)
+    for (int off = 1; off < PREFIX_THREADS; off *= 2) {
+        int v = (tid >= off) ? s_sum[tid - off] : 0;
+        __syncthreads();
+        s_sum[tid] += v;
+        __syncthreads();
+    }
+
+    // each thread writes the starts of its own clusters
+    int run = s_sum[tid] - sum; // total of everything before this thread's clusters
+    for (int c = lo; c < hi; c++) {
+        starts[c] = run;
+        cursor[c] = run;
+        run += counts[c];
+    }
+    if (tid == PREFIX_THREADS - 1) starts[C] = s_sum[tid];
+
+    // start[c] = where cluster c's section of lists begins (kept for scan kernel)
+    // cursor[c] = a copy that fill_kernel moves as it fills the section
+}
+
+// put each slot (one query, chosen cluster pair) into its cluster's section of list
+// One thread per slot/(query, cluster) pair
+__global__ void fill_kernel(const int* probe_ids, int* cursor, int* list, int num_slots) {
+    int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot < num_slots) {
+        //probe_ids[slot] is the cluster this slot choses
+        //cursor[idx] is the next free position in cluster idx's section
+        int pos = atomicAdd(&cursor[probe_ids[slot]], 1);
+        list[pos] = slot;
+    }
+}
+
+
+//One block per cluster. We score every member against every query that chose that cluster,
+// so each clsuter is read from memory once instead of once per query
+// Queries are loaded qdb at a time 
 __global__ void ivf_scan_kernel(
     const float* queries,
     const float* candidates, // sorted by cluster from preprocessing
     const int* query_labels,
     const int* candidate_labels,
     const int* offsets, // cluster c owns rows [offsets[c], offsets[c+1])
-    const int* probe_ids, // B x nprobe chosen clusters (from step 1)
+    const int* starts, // cluster c's slots are list[starts[c] .. starts[c+1])
+    const int* list, // slots grouped by cluster (from fill_kernel)
     float* partial_scores, // B x nprobe lists of k
     int* partial_indices,
-    int D, int nprobe, int k, int max_cluster
+    int D, int nprobe, int k, int max_cluster, int qpb
 ) {
-    extern __shared__ __align__(16) unsigned char smem[]; // 16-byte aligned for float4 reads of s_query
-    float* s_query = (float*)smem; // the query vector (128 numbers)
-    float* s_scores = s_query + D; // one score per cluster member
-    int* s_indices = (int*)(s_scores + max_cluster);  // each member's row number
 
-    __shared__ float warp_best[SCAN_WARPS];
-    __shared__ int warp_pos[SCAN_WARPS];
+    extern __shared__ __align__(16) unsigned char smem[];
+    float* s_query = (float*)smem;
+    float* s_scores = s_query + qpb * D; // qpb rows of max_cluster scores
+    int* s_slot = (int*)(s_scores + qpb * max_cluster); 
+    int* s_qlabel = s_slot + qpb;
 
-    int j = blockIdx.x; // which of this query's chosen clusters
-    int q = blockIdx.y; // which query
+    //A block is a cluster
+    int cluster = blockIdx.x;
+    int list_start = starts[cluster];
+    int num_queries = starts[cluster + 1] - list_start;
+    if (num_queries == 0) return; // nobody chose this cluster
+
     int tid = threadIdx.x;
-    int warp = tid / WARP_SIZE; // Each warp does 4 candidates at a time (but covers the entire query)
-    int lane = tid % WARP_SIZE; //32 lanes (one thread handles 4 query dimensions, but new 4 candidate numbers every time); multiples to 128 dimensions = 1 query vector per warp
-    // Note that each lane works on the same dimensions per candidate
-    int cluster = probe_ids[q * nprobe + j];
+    int warp = tid / WARP_SIZE;
+    int lane = tid % WARP_SIZE; // each lane covers 4 dimensions (one float4)
     int start = offsets[cluster];
     int size = offsets[cluster + 1] - start;
-    int qlabel = query_labels[q];
+    const float4 zero4 = make_float4(0.f, 0.f, 0.f, 0.f);
+    const float4* s_query4 = reinterpret_cast<const float4*>(s_query);
 
-    for (int d = tid; d < D; d += blockDim.x){
-        s_query[d] = queries[(size_t)q * D + d]; //copying query into shared memory
-    }
-    __syncthreads();
+    // Handle this cluster's queries qpb at a time (because of limited shared mem)
+    for (int first = 0; first < num_queries; first += qpb) {
+        int nq = min(qpb, num_queries - first); // queries in this pass
 
-    // Score every member. Each warp scores CANDS_PER_WARP candidates per iteration:
-    // warp 0 first takes candidates 0-3, then 32-35 ... Each lane covers 4 dimensions with one float4 load, 
-    // so a warp reads a whole 128 dim row in one coalesced instruction (all addresses sit next to each other). 
-    // All CANDS_PER_WARP loads are issued before any math, so they're in flight together instead of one at a time.
-
-    // each lane keeps its 4 query numbers (dimensions) in registers for the whole loop
-    const float4 q4 = (lane * 4 < D) ? reinterpret_cast<const float4*>(s_query)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
-
-    for (int base = warp * CANDS_PER_WARP; base < size; base += SCAN_WARPS * CANDS_PER_WARP) {
-        // base = first of this warp's 4 candidates
-
-        // loads, for each warp's 4 candidates, this lane's four numbers
-        float4 c4[CANDS_PER_WARP];
-        #pragma unroll
-        for (int u = 0; u < CANDS_PER_WARP; u++) {
-            int i = base + u;
-            c4[u] = (i < size && lane * 4 < D) ? reinterpret_cast<const float4*>(candidates + (size_t)(start + i) * D)[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+        // load this pass's queries into shared memory
+        for (int idx = tid; idx < nq * D; idx += blockDim.x) {
+            int qi = idx / D;
+            int q = list[list_start + first + qi] / nprobe;
+            s_query[idx] = queries[(size_t)q * D + idx % D];
         }
 
-        // this lane's piece of each dot product
-        float partial[CANDS_PER_WARP];
-        #pragma unroll
-        for (int u = 0; u < CANDS_PER_WARP; u++) {
-            partial[u] = q4.x * c4[u].x + q4.y * c4[u].y + q4.z * c4[u].z + q4.w * c4[u].w;
-        }
-
-        // add up the 32 lanes' pieces, for all the candidates at once
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset /= 2) {
-            #pragma unroll
-            for (int u = 0; u < CANDS_PER_WARP; u++) {
-                partial[u] += __shfl_xor_sync(FULL_MASK, partial[u], offset);
-            }
-        }
-
-        if (lane == 0) {
-            #pragma unroll
-            for (int u = 0; u < CANDS_PER_WARP; u++) {
-                int i = base + u;
-                if (i < size) {
-                    int row = start + i;
-                    // same-label candidates are not negatives
-                    s_scores[i] = (candidate_labels[row] != qlabel) ? partial[u] : -INFINITY;
-                    s_indices[i] = row;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    // We keep the top k highest of all the scores left in shared memory (writes them as this clusters top 10)
-    for (int r = 0; r < k; r++) {
-        // each thread's best over its positions
-        float best = -INFINITY;
-        int best_pos = -1;
-        for (int i = tid; i < size; i += blockDim.x) {
-            if (s_scores[i] > best) {
-                best = s_scores[i];
-                best_pos = i;
-            }
-        }
-        // best within each warp
-        for (int offset = 16; offset > 0; offset /= 2) {
-            float other_score = __shfl_down_sync(FULL_MASK, best, offset);
-            int other_pos = __shfl_down_sync(FULL_MASK, best_pos, offset);
-            if (other_score > best) {
-                best = other_score;
-                best_pos = other_pos;
-            }
-        }
-        if (lane == 0) {
-            warp_best[warp] = best;
-            warp_pos[warp] = best_pos;
+        if (tid < nq) {
+            int slot = list[list_start + first + tid];
+            s_slot[tid] = slot; //where the results go
+            s_qlabel[tid] = query_labels[slot / nprobe]; //that query's label
         }
         __syncthreads();
 
-        // warp 0 picks the best of the warp winners, records it, and removes it
-        if (warp == 0) {
-            best = (lane < SCAN_WARPS) ? warp_best[lane] : -INFINITY;
-            best_pos = (lane < SCAN_WARPS) ? warp_pos[lane] : -1;
-            for (int offset = 16; offset > 0; offset /= 2) {
-                float other_score = __shfl_down_sync(FULL_MASK, best, offset);
-                int other_pos = __shfl_down_sync(FULL_MASK, best_pos, offset);
-                if (other_score > best) {
-                    best = other_score;
-                    best_pos = other_pos;
+        // The 8 warps split the candidates, 4 at a time (warp 0 takes 0-3, then 32-35 ...). A warp
+        // loads its 4 candidates once into registers (each lane holds 4 dimensions of each,
+        // one coalesced float4 load per candidate), then loops over the queries in shared memory,
+        // computing each query x candidate dot product and writing it to that query's row.
+        // So each candidate is read from global memory once per pass, not once per query.
+        // fill s_scores, a table with one row per query in this pass and one column per
+        // candidate in the cluster (-inf where the labels match).
+
+        for (int base = warp * CANDS_PER_WARP; base < size; base += SCAN_WARPS * CANDS_PER_WARP) {
+            // base = first of this warp's 4 candidates
+            float4 c4[CANDS_PER_WARP];
+            int clabel[CANDS_PER_WARP];
+
+            // loads, for each of the warp's 4 candidates, this lane's four numbers (and its label)
+            for (int u = 0; u < CANDS_PER_WARP; u++) {
+                int i = base + u;
+                c4[u] = (i < size && lane * 4 < D)
+                    ? reinterpret_cast<const float4*>(candidates + (size_t)(start + i) * D)[lane]
+                    : zero4;
+                clabel[u] = (i < size) ? candidate_labels[start + i] : 0;
+            }
+
+            for (int qi = 0; qi < nq; qi++) {
+                //Get this lane's 4 numbers of the query
+                const float4 q4 = (lane * 4 < D) ? s_query4[qi * (D / 4) + lane] : zero4;
+
+                // this lane's piece of each dot product
+                float partial[CANDS_PER_WARP];
+                for (int u = 0; u < CANDS_PER_WARP; u++)
+                    partial[u] = q4.x * c4[u].x + q4.y * c4[u].y + q4.z * c4[u].z + q4.w * c4[u].w;
+
+                // add up the 32 lanes' pieces, for all the candidates at once
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    for (int u = 0; u < CANDS_PER_WARP; u++) {
+                        partial[u] += __shfl_xor_sync(FULL_MASK, partial[u], offset);
+                    }
+                }
+
+                // lane 0 stores the scores in this query's row
+                if (lane == 0) {
+                    for (int u = 0; u < CANDS_PER_WARP; u++) {
+                        int i = base + u;
+                        if (i < size) // same label candidates are not negatives
+                            s_scores[qi * max_cluster + i] = (clabel[u] != s_qlabel[qi]) ? partial[u] : -INFINITY;
+                    }
                 }
             }
-            if (lane == 0) {
-                bool found = (best_pos >= 0 && best != -INFINITY);
-                int out = (q * nprobe + j) * k + r;
-                partial_scores[out] = best;
-                partial_indices[out] = found ? s_indices[best_pos] : -1;
-                if (found) s_scores[best_pos] = -INFINITY;
+        }
+        __syncthreads();
+
+        // one warp per query in this pass (warp 0 takes query 0, warp 1 query 1)
+        // Each warp finds the best score in its query's row, writes it out, sets it to -inf,
+        // and repeats k times, so it writes that query's top k for this cluster.
+        for (int qi = warp; qi < nq; qi += SCAN_WARPS) {
+            float* scores = s_scores + qi * max_cluster; // this query's row
+            int slot = s_slot[qi];
+            for (int r = 0; r < k; r++) {
+                // each lane's best over its positions (lane, lane + 32, ...)
+                float best = -INFINITY;
+                int best_pos = -1;
+                for (int i = lane; i < size; i += WARP_SIZE) {
+                    if (scores[i] > best) {
+                        best = scores[i];
+                        best_pos = i;
+                    }
+                }
+
+                // best within the warp; xor shuffles leave every lane with the same winner
+                for (int offset = 16; offset > 0; offset /= 2) {
+                    float other_score = __shfl_xor_sync(FULL_MASK, best, offset);
+                    int other_pos = __shfl_xor_sync(FULL_MASK, best_pos, offset);
+                    if (other_score > best || (other_score == best && other_pos < best_pos)) {
+                        best = other_score;
+                        best_pos = other_pos;
+                    }
+                }
+                // lane 0 writes it to this slot's list (slot = q * nprobe + j) and removes it
+                if (lane == 0) {
+                    bool found = (best_pos >= 0 && best != -INFINITY);
+                    int out = slot * k + r;
+                    partial_scores[out] = best;
+                    partial_indices[out] = found ? start + best_pos : -1; // position -> candidate row
+                    if (found) scores[best_pos] = -INFINITY;
+                }
+                __syncwarp(); // the whole warp sees the removal before the next round
             }
         }
-        __syncthreads(); // everyone sees the removal
-    }
+        __syncthreads(); // finished with shared memory before the next pass overwrites it
+    } // end of pass loop
 }
 
 // Average time of fn() over `iterations` runs, in ms.
@@ -190,12 +261,16 @@ int main(int argc, char** argv) {
     require(nprobe <= C, "nprobe must be <= the number of clusters");
     require(nprobe <= TILE, "nprobe must be <= 256 (clusters are chosen with tiled_fused's top-k)");
 
-    // shared memory for the scan kernel is sized by the largest cluster
+    // shared memory for the scan kernel: per query, its vector + a score per member of the
+    // largest cluster + its slot and label. Fit up to QUERIES_PER_PASS queries in 47 KB.
     int max_cluster = 0;
     for (int c = 0; c < C; c++)
         max_cluster = std::max(max_cluster, data.offsets[c + 1] - data.offsets[c]);
-    const size_t scan_smem = (size_t)D * sizeof(float) + (size_t)max_cluster * (sizeof(float) + sizeof(int));
-    require(scan_smem <= 47 * 1024, "largest cluster doesn't fit in shared memory (use more clusters)");
+    const size_t smem_per_query = (size_t)(D + max_cluster) * sizeof(float) + 2 * sizeof(int);
+    const int qpb = (int)std::min<size_t>(QUERIES_PER_PASS, (47 * 1024) / smem_per_query);
+    require(qpb >= 1, "largest cluster doesn't fit in shared memory (use more clusters)");
+    const size_t scan_smem = qpb * smem_per_query;
+    const int num_slots = B * nprobe; // one slot per (query, chosen cluster)
 
     // centroids get label -1, which never equals a query's label, so no centroid is masked
     std::vector<int> h_centroid_labels(C, -1);
@@ -205,6 +280,7 @@ int main(int argc, char** argv) {
     int *d_query_labels, *d_candidate_labels, *d_centroid_labels, *d_offsets;
     float *d_probe_scores, *d_scan_scores, *d_topk_scores;
     int *d_probe_ids, *d_scan_indices, *d_topk_indices;
+    int *d_counts, *d_starts, *d_cursor, *d_list; // group step: slots grouped by cluster
 
     // allocate GPU memory
     CUDA_CHECK(cudaMalloc((void**)&d_queries, (size_t)B * D * sizeof(float)));
@@ -220,6 +296,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc((void**)&d_scan_indices, (size_t)B * nprobe * k * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_topk_scores, (size_t)B * k * sizeof(float)));
     CUDA_CHECK(cudaMalloc((void**)&d_topk_indices, (size_t)B * k * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&d_counts, C * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&d_starts, (C + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&d_cursor, C * sizeof(int)));
+    CUDA_CHECK(cudaMalloc((void**)&d_list, (size_t)num_slots * sizeof(int)));
 
     // step 1 workspace: top-nprobe centroids per query, via the brute-force pipeline
     FusedTopk probe_work = alloc_fused_topk(B, C, D, nprobe);
@@ -235,16 +315,27 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy(d_centroid_labels, h_centroid_labels.data(), C * sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_offsets, data.offsets.data(), (C + 1) * sizeof(int), cudaMemcpyHostToDevice));
 
-    // the three steps
+    // the four steps
     auto choose_clusters = [&]() {
         run_fused_topk(probe_work, d_queries, d_centroids, d_query_labels, d_centroid_labels,
                        d_probe_scores, d_probe_ids);
     };
+    // group: count per cluster -> starts (prefix sum) -> fill list (one thread per slot)
+    auto group = [&]() {
+        const int threads = 256;
+        const int blocks = (num_slots + threads - 1) / threads;
+        CUDA_CHECK(cudaMemsetAsync(d_counts, 0, C * sizeof(int)));
+        count_kernel<<<blocks, threads>>>(d_probe_ids, d_counts, num_slots);
+        prefix_sum_kernel<<<1, PREFIX_THREADS>>>(d_counts, d_starts, d_cursor, C);
+        fill_kernel<<<blocks, threads>>>(d_probe_ids, d_cursor, d_list, num_slots);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    // scan: one block per cluster
     auto scan = [&]() {
-        ivf_scan_kernel<<<dim3(nprobe, B), SCAN_THREADS, scan_smem>>>(
+        ivf_scan_kernel<<<C, SCAN_THREADS, scan_smem>>>(
             d_queries, d_candidates, d_query_labels, d_candidate_labels,
-            d_offsets, d_probe_ids, d_scan_scores, d_scan_indices,
-            D, nprobe, k, max_cluster
+            d_offsets, d_starts, d_list, d_scan_scores, d_scan_indices,
+            D, nprobe, k, max_cluster, qpb
         );
         CUDA_CHECK(cudaGetLastError());
     };
@@ -254,6 +345,7 @@ int main(int argc, char** argv) {
     };
     auto run = [&]() {
         choose_clusters();
+        group();
         scan();
         merge();
     };
@@ -266,12 +358,15 @@ int main(int argc, char** argv) {
     // previous step's output still sitting in its buffer)
     float total_ms = time_ms(run, iterations);
     float choose_ms = time_ms(choose_clusters, iterations);
+    float group_ms = time_ms(group, iterations);
     float scan_ms = time_ms(scan, iterations);
     float merge_ms = time_ms(merge, iterations);
 
-    printf("B=%d N=%d D=%d k=%d C=%d nprobe=%d (largest cluster %d)\n", B, N, D, k, C, nprobe, max_cluster);
+    printf("B=%d N=%d D=%d k=%d C=%d nprobe=%d (largest cluster %d, %d queries per scan pass)\n",
+           B, N, D, k, C, nprobe, max_cluster, qpb);
     printf("Average latency: %.4f ms\n", total_ms);
-    printf("  choose clusters %.4f ms | scan %.4f ms | merge %.4f ms\n", choose_ms, scan_ms, merge_ms);
+    printf("  choose clusters %.4f ms | group %.4f ms | scan %.4f ms | merge %.4f ms\n",
+           choose_ms, group_ms, scan_ms, merge_ms);
 
     // Copy outputs to CPU
     std::vector<float> h_scores((size_t)B * k);
@@ -364,6 +459,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaFree(d_scan_indices));
     CUDA_CHECK(cudaFree(d_topk_scores));
     CUDA_CHECK(cudaFree(d_topk_indices));
+    CUDA_CHECK(cudaFree(d_counts));
+    CUDA_CHECK(cudaFree(d_starts));
+    CUDA_CHECK(cudaFree(d_cursor));
+    CUDA_CHECK(cudaFree(d_list));
     free_fused_topk(probe_work);
     free_merge_buffers(final_merge);
 
