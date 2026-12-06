@@ -590,6 +590,7 @@ __global__ void tiled_quantized_kernel(
     }
 }
 
+template<int PADDED_D>
 __global__ void sparse_screen_kernel(
     const int8_t* quant_queries,
     const int8_t* quant_candidates,
@@ -628,11 +629,11 @@ __global__ void sparse_screen_kernel(
     int tile = blockIdx.y;
     int qBase = blockIdx.x * QUERIES_PER_BLOCK;
 
-    int paddedD = ((D + 15) / 16) * 16;
+    constexpr int paddedD = PADDED_D;
 
     constexpr int VEC_STRIDE = SPARSE_PACKED_STRIDE / 4;
 
-    int vecD = paddedD / 16;
+    constexpr int vecD = paddedD / 16;
 
     const int4* vec_queries = reinterpret_cast<const int4*>(quant_queries);
 
@@ -690,7 +691,7 @@ __global__ void sparse_screen_kernel(
     int group = lane / 4;
     int thread_in_group = lane % 4;
 
-    constexpr int MMA_STEPS = MAX_DIM / 16;
+    constexpr int MMA_STEPS = PADDED_D / 16;
 
     int query_frag0[MMA_STEPS];
     int query_frag1[MMA_STEPS];
@@ -800,52 +801,31 @@ __global__ void sparse_screen_kernel(
         #pragma unroll
         for (int step = 0; step < MMA_STEPS; step++) {
 
-            if (step * 16 < paddedD) {
+            int next_b0 = 0;
+            int next_b1 = 0;
 
-                int next_b0 = 0;
-                int next_b1 = 0;
+            if (step + 1 < MMA_STEPS) {
 
-                // Prefetch the next iteration's fragments.
-                if (step + 1 < MMA_STEPS &&
-                    (step + 1) * 16 < paddedD) {
+                int next_dim =
+                    (step + 1) * 4 + thread_in_group;
 
-                    int next_dim =
-                        (step + 1) * 4 + thread_in_group;
+                next_b0 =
+                    C[cRow0][next_dim ^ cSwizzle0];
 
-                    next_b0 = C[cRow0][next_dim ^ cSwizzle0];
-                    
-                    next_b1 = C[cRow1][next_dim ^ cSwizzle1];
-                }
-
-                int a0 = query_frag0[step];
-                int a1 = query_frag1[step];
-
-                // Compute using the current fragments while
-                // the next fragments are being loaded.
-                mma_int8(
-                    a0, b0,
-                    acc00[0], acc00[1]
-                );
-
-                mma_int8(
-                    a0, b1,
-                    acc01[0], acc01[1]
-                );
-
-                mma_int8(
-                    a1, b0,
-                    acc10[0], acc10[1]
-                );
-
-                mma_int8(
-                    a1, b1,
-                    acc11[0], acc11[1]
-                );
-
-                // Advance the register pipeline.
-                b0 = next_b0;
-                b1 = next_b1;
+                next_b1 =
+                    C[cRow1][next_dim ^ cSwizzle1];
             }
+
+            int a0 = query_frag0[step];
+            int a1 = query_frag1[step];
+
+            mma_int8(a0, b0, acc00[0], acc00[1]);
+            mma_int8(a0, b1, acc01[0], acc01[1]);
+            mma_int8(a1, b0, acc10[0], acc10[1]);
+            mma_int8(a1, b1, acc11[0], acc11[1]);
+
+            b0 = next_b0;
+            b1 = next_b1;
         }
 
         float cs_reg[4];

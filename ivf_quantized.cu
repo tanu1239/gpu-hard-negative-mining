@@ -445,22 +445,34 @@ int main(int argc, char** argv) {
             quant_num_tiles
         );
     
-        sparse_screen_kernel<<<blocks, BLOCK_THREADS>>>(
-            d_quant_queries,
-            d_quant_candidates,
-            d_query_scales,
-            d_candidate_scales,
-            d_query_errors,
-            d_candidate_errors,
-            d_thresholds,
-            d_query_labels,
-            d_candidate_labels,
-            d_survivor_indices,
-            d_survivor_counts,
-            B,
-            N,
-            D
-        );
+        #define LAUNCH_SCREEN(PD) \
+            sparse_screen_kernel<PD><<<blocks, BLOCK_THREADS>>>( \
+                d_quant_queries, \
+                d_quant_candidates, \
+                d_query_scales, \
+                d_candidate_scales, \
+                d_query_errors, \
+                d_candidate_errors, \
+                d_thresholds, \
+                d_query_labels, \
+                d_candidate_labels, \
+                d_survivor_indices, \
+                d_survivor_counts, \
+                B, N, D \
+            )
+
+        switch (((D + 15) / 16) * 16) {
+            case 16:  LAUNCH_SCREEN(16);  break;
+            case 32:  LAUNCH_SCREEN(32);  break;
+            case 48:  LAUNCH_SCREEN(48);  break;
+            case 64:  LAUNCH_SCREEN(64);  break;
+            case 80:  LAUNCH_SCREEN(80);  break;
+            case 96:  LAUNCH_SCREEN(96);  break;
+            case 112: LAUNCH_SCREEN(112); break;
+            case 128: LAUNCH_SCREEN(128); break;
+        }
+
+        #undef LAUNCH_SCREEN
     
         CUDA_CHECK(cudaGetLastError());
     };
