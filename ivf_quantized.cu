@@ -305,16 +305,16 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMalloc((void**)&d_starts, (C + 1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_cursor, C * sizeof(int)));
     CUDA_CHECK(cudaMalloc((void**)&d_list, (size_t)num_slots * sizeof(int)));
+    const int quant_stride = ((D + 15) / 16) * 16;
     CUDA_CHECK(cudaMalloc(
-        (void**)&d_quant_candidates,
-        (size_t)N * D * sizeof(int8_t)
+        &d_quant_candidates,
+        (size_t)N * quant_stride * sizeof(int8_t)
     ));
-    
+
     CUDA_CHECK(cudaMalloc(
-        (void**)&d_quant_queries,
-        (size_t)B * D * sizeof(int8_t)
+        &d_quant_queries,
+        (size_t)B * quant_stride * sizeof(int8_t)
     ));
-    
     CUDA_CHECK(cudaMalloc(
         (void**)&d_candidate_scales,
         N * sizeof(float)

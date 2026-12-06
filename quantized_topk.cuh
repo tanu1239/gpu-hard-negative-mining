@@ -21,6 +21,7 @@ __global__ void quantize_vectors(
     if (row >= N) return;
 
     const float* x = vectors + (size_t)row * D;
+    int quant_stride = ((D + 15) / 16) * 16;
 
     float max_abs = 0.0f;
 
@@ -48,13 +49,21 @@ __global__ void quantize_vectors(
         int value = __float2int_rn(original / scale);
         value = max(-127, min(127, value));
 
-        quantized[(size_t)row * D + d] =
-            static_cast<int8_t>(value);
+        quantized[(size_t)row * quant_stride + d] = static_cast<int8_t>(value);
 
         float reconstructed = value * scale;
         float diff = original - reconstructed;
 
         error_sq += diff * diff;
+    }
+
+    // Zero-pad the quantized vector to a
+    // 16-byte-aligned stride.
+    for (int d = D + lane;
+        d < quant_stride;
+        d += 32) {
+
+    quantized[(size_t)row * quant_stride + d] = 0;
     }
 
     // Warp reduction to calculate reconstruction error
@@ -152,8 +161,8 @@ __global__ void tiled_quantized_kernel(
     int tile = blockIdx.y;
     int qBase = blockIdx.x * QUERIES_PER_BLOCK;
 
-    int packedD = D / 4;
     int paddedD = ((D + 15) / 16) * 16;
+    int packedD = paddedD / 4;
 
     unsigned int local_survivors = 0;
 
@@ -177,7 +186,7 @@ __global__ void tiled_quantized_kernel(
         ? packed_queries[(size_t)q * packedD + d]
         : 0;
     }
-    
+
     // Original top-k ownership.
     int qWarp = qBase + warp * QUERIES_PER_WARP;
     int qRow = warp * QUERIES_PER_WARP;
@@ -618,71 +627,39 @@ __global__ void sparse_screen_kernel(
     int tile = blockIdx.y;
     int qBase = blockIdx.x * QUERIES_PER_BLOCK;
 
-    int packedD = D / 4;
     int paddedD = ((D + 15) / 16) * 16;
 
-    const int* packed_queries =
-        reinterpret_cast<const int*>(quant_queries);
+    constexpr int VEC_STRIDE = TC_PACKED_STRIDE / 4;
 
-    const int* packed_candidates =
-        reinterpret_cast<const int*>(quant_candidates);
+    int vecD = paddedD / 16;
 
-    // Vectorized query loading.
-    if (D % 16 == 0) {
+    const int4* vec_queries = reinterpret_cast<const int4*>(quant_queries);
 
-        constexpr int VEC_STRIDE =
-            TC_PACKED_STRIDE / 4;
+    const int4* vec_candidates = reinterpret_cast<const int4*>(quant_candidates);
 
-        int vecD = D / 16;
+    // All quantized query rows are now aligned.
+    int4* shared_queries =
+    reinterpret_cast<int4*>(Q);
 
-        const int4* vec_queries =
-            reinterpret_cast<const int4*>(
-                quant_queries
-            );
+    for (int i = tid;
+    i < QUERIES_PER_BLOCK * VEC_STRIDE;
+    i += blockDim.x) {
 
-        int4* shared_queries =
-            reinterpret_cast<int4*>(Q);
+    int row = i / VEC_STRIDE;
+    int v = i % VEC_STRIDE;
 
-        for (int i = tid;
-            i < QUERIES_PER_BLOCK * VEC_STRIDE;
-            i += blockDim.x) {
+    int q = qBase + row;
 
-            int row = i / VEC_STRIDE;
-            int v = i % VEC_STRIDE;
+    int4 data = make_int4(0, 0, 0, 0);
 
-            int q = qBase + row;
+    if (q < B && v < vecD) {
 
-            int4 data = make_int4(0, 0, 0, 0);
-
-            if (q < B && v < vecD) {
-
-                data = vec_queries[
-                    (size_t)q * vecD + v
-                ];
-            }
-
-            shared_queries[i] = data;
-        }
+        data = vec_queries[
+            (size_t)q * vecD + v
+        ];
     }
 
-    // Scalar fallback.
-    else {
-
-        for (int i = tid;
-            i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
-            i += blockDim.x) {
-
-            int row = i / TC_PACKED_STRIDE;
-            int d = i % TC_PACKED_STRIDE;
-            int q = qBase + row;
-
-            Q[row][d] =
-                (q < B && d < packedD)
-                ? packed_queries[
-                    (size_t)q * packedD + d
-                ]
-                : 0;
-        }
+    shared_queries[i] = data;
     }
 
     if (tid < QUERIES_PER_BLOCK) {
@@ -749,62 +726,29 @@ __global__ void sparse_screen_kernel(
         int cBase =
             tile * TILE + pass * TC_PASS_CANDS;
 
-        // Vectorized global-to-shared candidate loading.
-        if (D % 16 == 0) {
+        // All quantized candidate rows are now aligned.
+        int4* shared_candidates =
+        reinterpret_cast<int4*>(C);
 
-            constexpr int VEC_STRIDE =
-                TC_PACKED_STRIDE / 4;
+        for (int i = tid;
+        i < TC_PASS_CANDS * VEC_STRIDE;
+        i += blockDim.x) {
 
-            int vecD = D / 16;
+        int row = i / VEC_STRIDE;
+        int v = i % VEC_STRIDE;
 
-            const int4* vec_candidates =
-                reinterpret_cast<const int4*>(
-                    quant_candidates
-                );
+        int c = cBase + row;
 
-            int4* shared_candidates =
-                reinterpret_cast<int4*>(C);
+        int4 data = make_int4(0, 0, 0, 0);
 
-            for (int i = tid;
-                i < TC_PASS_CANDS * VEC_STRIDE;
-                i += blockDim.x) {
+        if (c < N && v < vecD) {
 
-                int row = i / VEC_STRIDE;
-                int v = i % VEC_STRIDE;
-
-                int c = cBase + row;
-
-                int4 data = make_int4(0, 0, 0, 0);
-
-                if (c < N && v < vecD) {
-
-                    data = vec_candidates[
-                        (size_t)c * vecD + v
-                    ];
-                }
-
-                shared_candidates[i] = data;
-            }
+            data = vec_candidates[
+                (size_t)c * vecD + v
+            ];
         }
 
-        // Scalar fallback for unaligned dimensions.
-        else {
-
-            for (int i = tid;
-                i < TC_PASS_CANDS * TC_PACKED_STRIDE;
-                i += blockDim.x) {
-
-                int row = i / TC_PACKED_STRIDE;
-                int d = i % TC_PACKED_STRIDE;
-                int c = cBase + row;
-
-                C[row][d] =
-                    (c < N && d < packedD)
-                    ? packed_candidates[
-                        (size_t)c * packedD + d
-                    ]
-                    : 0;
-            }
+        shared_candidates[i] = data;
         }
 
         if (tid < TC_PASS_CANDS) {
