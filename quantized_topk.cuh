@@ -166,18 +166,18 @@ __global__ void tiled_quantized_kernel(
     // Load all queries into shared memory.
     // Dimensions beyond D are padded with zeros.
     for (int i = tid;
-         i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
-         i += blockDim.x) {
+        i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
+        i += blockDim.x) {
 
-        int row = i / TC_PACKED_STRIDE;
-        int d = i % TC_PACKED_STRIDE;
-        int q = qBase + row;
+    int row = i / TC_PACKED_STRIDE;
+    int d = i % TC_PACKED_STRIDE;
+    int q = qBase + row;
 
-        Q[row][d] = (q < B && d < packedD)
-            ? packed_queries[(size_t)q * packedD + d]
-            : 0;
+    Q[row][d] = (q < B && d < packedD)
+        ? packed_queries[(size_t)q * packedD + d]
+        : 0;
     }
-
+    
     // Original top-k ownership.
     int qWarp = qBase + warp * QUERIES_PER_WARP;
     int qRow = warp * QUERIES_PER_WARP;
@@ -594,11 +594,11 @@ __global__ void sparse_screen_kernel(
     int* survivor_counts,
     int B, int N, int D
 ) {
-    __shared__ int Q[
+    __shared__ __align__(16) int Q[
         QUERIES_PER_BLOCK
     ][TC_PACKED_STRIDE];
-
-    __shared__ int C[
+    
+    __shared__ __align__(16) int C[
         TC_PASS_CANDS
     ][TC_PACKED_STRIDE];
 
@@ -627,19 +627,62 @@ __global__ void sparse_screen_kernel(
     const int* packed_candidates =
         reinterpret_cast<const int*>(quant_candidates);
 
-    // Load queries once per block.
-    for (int i = tid;
-         i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
-         i += blockDim.x) {
+    // Vectorized query loading.
+    if (D % 16 == 0) {
 
-        int row = i / TC_PACKED_STRIDE;
-        int d = i % TC_PACKED_STRIDE;
-        int q = qBase + row;
+        constexpr int VEC_STRIDE =
+            TC_PACKED_STRIDE / 4;
 
-        Q[row][d] =
-            (q < B && d < packedD)
-            ? packed_queries[(size_t)q * packedD + d]
-            : 0;
+        int vecD = D / 16;
+
+        const int4* vec_queries =
+            reinterpret_cast<const int4*>(
+                quant_queries
+            );
+
+        int4* shared_queries =
+            reinterpret_cast<int4*>(Q);
+
+        for (int i = tid;
+            i < QUERIES_PER_BLOCK * VEC_STRIDE;
+            i += blockDim.x) {
+
+            int row = i / VEC_STRIDE;
+            int v = i % VEC_STRIDE;
+
+            int q = qBase + row;
+
+            int4 data = make_int4(0, 0, 0, 0);
+
+            if (q < B && v < vecD) {
+
+                data = vec_queries[
+                    (size_t)q * vecD + v
+                ];
+            }
+
+            shared_queries[i] = data;
+        }
+    }
+
+    // Scalar fallback.
+    else {
+
+        for (int i = tid;
+            i < QUERIES_PER_BLOCK * TC_PACKED_STRIDE;
+            i += blockDim.x) {
+
+            int row = i / TC_PACKED_STRIDE;
+            int d = i % TC_PACKED_STRIDE;
+            int q = qBase + row;
+
+            Q[row][d] =
+                (q < B && d < packedD)
+                ? packed_queries[
+                    (size_t)q * packedD + d
+                ]
+                : 0;
+        }
     }
 
     if (tid < QUERIES_PER_BLOCK) {
@@ -706,21 +749,62 @@ __global__ void sparse_screen_kernel(
         int cBase =
             tile * TILE + pass * TC_PASS_CANDS;
 
-        // Cooperatively load candidates.
-        for (int i = tid;
-             i < TC_PASS_CANDS * TC_PACKED_STRIDE;
-             i += blockDim.x) {
+        // Vectorized global-to-shared candidate loading.
+        if (D % 16 == 0) {
 
-            int row = i / TC_PACKED_STRIDE;
-            int d = i % TC_PACKED_STRIDE;
-            int c = cBase + row;
+            constexpr int VEC_STRIDE =
+                TC_PACKED_STRIDE / 4;
 
-            C[row][d] =
-                (c < N && d < packedD)
-                ? packed_candidates[
-                    (size_t)c * packedD + d
-                  ]
-                : 0;
+            int vecD = D / 16;
+
+            const int4* vec_candidates =
+                reinterpret_cast<const int4*>(
+                    quant_candidates
+                );
+
+            int4* shared_candidates =
+                reinterpret_cast<int4*>(C);
+
+            for (int i = tid;
+                i < TC_PASS_CANDS * VEC_STRIDE;
+                i += blockDim.x) {
+
+                int row = i / VEC_STRIDE;
+                int v = i % VEC_STRIDE;
+
+                int c = cBase + row;
+
+                int4 data = make_int4(0, 0, 0, 0);
+
+                if (c < N && v < vecD) {
+
+                    data = vec_candidates[
+                        (size_t)c * vecD + v
+                    ];
+                }
+
+                shared_candidates[i] = data;
+            }
+        }
+
+        // Scalar fallback for unaligned dimensions.
+        else {
+
+            for (int i = tid;
+                i < TC_PASS_CANDS * TC_PACKED_STRIDE;
+                i += blockDim.x) {
+
+                int row = i / TC_PACKED_STRIDE;
+                int d = i % TC_PACKED_STRIDE;
+                int c = cBase + row;
+
+                C[row][d] =
+                    (c < N && d < packedD)
+                    ? packed_candidates[
+                        (size_t)c * packedD + d
+                    ]
+                    : 0;
+            }
         }
 
         if (tid < TC_PASS_CANDS) {
