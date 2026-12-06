@@ -100,6 +100,7 @@ __global__ void extract_thresholds(
 #define TC_PASS_CANDS 64
 #define TC_PASSES (TILE / TC_PASS_CANDS)
 #define TC_PACKED_STRIDE 36
+#define SPARSE_PACKED_STRIDE 32
 #define SPARSE_CAPACITY 8192
 #define VERIFY_THREADS 256
 #define VERIFY_WARPS (VERIFY_THREADS / 32)
@@ -605,11 +606,11 @@ __global__ void sparse_screen_kernel(
 ) {
     __shared__ __align__(16) int Q[
         QUERIES_PER_BLOCK
-    ][TC_PACKED_STRIDE];
+    ][SPARSE_PACKED_STRIDE];
     
     __shared__ __align__(16) int C[
         TC_PASS_CANDS
-    ][TC_PACKED_STRIDE];
+    ][SPARSE_PACKED_STRIDE];
 
     __shared__ float QScale[QUERIES_PER_BLOCK];
     __shared__ float QError[QUERIES_PER_BLOCK];
@@ -629,7 +630,7 @@ __global__ void sparse_screen_kernel(
 
     int paddedD = ((D + 15) / 16) * 16;
 
-    constexpr int VEC_STRIDE = TC_PACKED_STRIDE / 4;
+    constexpr int VEC_STRIDE = SPARSE_PACKED_STRIDE / 4;
 
     int vecD = paddedD / 16;
 
@@ -659,7 +660,9 @@ __global__ void sparse_screen_kernel(
         ];
     }
 
-    shared_queries[i] = data;
+    int swizzled_v = v ^ (row & 7);
+
+    shared_queries[row * VEC_STRIDE + swizzled_v] = data;
     }
 
     if (tid < QUERIES_PER_BLOCK) {
@@ -697,11 +700,20 @@ __global__ void sparse_screen_kernel(
 
         int dim = step * 4 + thread_in_group;
 
+        int row0 = mma_q + group;
+        int row1 = mma_q + 8 + group;
+
+        int swizzled_dim0 =
+            dim ^ ((row0 & 7) * 4);
+
+        int swizzled_dim1 =
+            dim ^ ((row1 & 7) * 4);
+
         query_frag0[step] =
-            Q[mma_q + group][dim];
+            Q[row0][swizzled_dim0];
 
         query_frag1[step] =
-            Q[mma_q + 8 + group][dim];
+            Q[row1][swizzled_dim1];
     }
 
     // Query metadata remains in registers.
@@ -734,21 +746,23 @@ __global__ void sparse_screen_kernel(
         i < TC_PASS_CANDS * VEC_STRIDE;
         i += blockDim.x) {
 
-        int row = i / VEC_STRIDE;
-        int v = i % VEC_STRIDE;
+            int row = i / VEC_STRIDE;
+            int v = i % VEC_STRIDE;
 
-        int c = cBase + row;
+            int c = cBase + row;
 
-        int4 data = make_int4(0, 0, 0, 0);
+            int4 data = make_int4(0, 0, 0, 0);
 
-        if (c < N && v < vecD) {
+            if (c < N && v < vecD) {
 
-            data = vec_candidates[
-                (size_t)c * vecD + v
-            ];
-        }
+                data = vec_candidates[
+                    (size_t)c * vecD + v
+                ];
+            }
 
-        shared_candidates[i] = data;
+            int swizzled_v = v ^ (row & 7);
+
+            shared_candidates[row * VEC_STRIDE + swizzled_v] = data;
         }
 
         if (tid < TC_PASS_CANDS) {
@@ -773,8 +787,15 @@ __global__ void sparse_screen_kernel(
         int acc11[2] = {0, 0};
 
         // Prefetch the first candidate fragments.
-        int b0 = C[mma_c + group][thread_in_group];
-        int b1 = C[mma_c + 8 + group][thread_in_group];
+        int cRow0 = mma_c + group;
+        int cRow1 = mma_c + 8 + group;
+
+        int cSwizzle0 = (cRow0 & 7) * 4;
+        int cSwizzle1 = (cRow1 & 7) * 4;
+
+        int b0 = C[cRow0][thread_in_group ^ cSwizzle0];
+
+        int b1 = C[cRow1][thread_in_group ^ cSwizzle1];
 
         #pragma unroll
         for (int step = 0; step < MMA_STEPS; step++) {
@@ -791,11 +812,9 @@ __global__ void sparse_screen_kernel(
                     int next_dim =
                         (step + 1) * 4 + thread_in_group;
 
-                    next_b0 =
-                        C[mma_c + group][next_dim];
-
-                    next_b1 =
-                        C[mma_c + 8 + group][next_dim];
+                    next_b0 = C[cRow0][next_dim ^ cSwizzle0];
+                    
+                    next_b1 = C[cRow1][next_dim ^ cSwizzle1];
                 }
 
                 int a0 = query_frag0[step];
