@@ -1,0 +1,84 @@
+Compiling tiled_fused
+Compiling ivf
+Compiling ivf_quantized
+
+Profiling random / pytorch
+  Latency: 0.6596 ms
+  Peak allocated: 72.77 MiB
+  Setup: 5.089 ms
+  Stage timings: {'similarity': 0.22832576051354408, 'label_masking': 0.10367743983864784, 'topk': 0.34799904108047486}
+
+Profiling random / tiled_fused
+  Latency: 0.4712 ms
+  Peak allocated: 50.19 MiB
+  Setup: 5.140 ms
+  Stage timings: {'fused_similarity_topk': 0.443554, 'comparison_rebuild': 0.017311}
+
+Profiling random / ivf
+  Latency: 3.6991 ms
+  Peak allocated: 49.48 MiB
+  Setup: 2427.092 ms
+  Stage timings: {'cluster_selection': 0.134739, 'cluster_scan': 3.545136, 'comparison_rebuild': 0.007997}
+
+Profiling random / ivf_quantized
+  Latency: 0.2029 ms
+  Peak allocated: 64.48 MiB
+  Setup: 4516.425 ms
+  Stage timings: {'cluster_selection': 0.047847, 'query_grouping': 0.008715, 'cluster_scan': 0.042002, 'ivf_comparison_rebuild': 0.006668, 'threshold_extraction': 0.001843, 'query_quantization': 0.002765, 'int8_screening': 0.051773, 'fp32_verification': 0.013359, 'sparse_topk': 0.012641, 'overflow_fallback': 0.001679}
+
+Profiling glove / pytorch
+  Latency: 6.7819 ms
+  Peak allocated: 646.80 MiB
+  Setup: 46.011 ms
+  Stage timings: {'similarity': 2.453596816062927, 'label_masking': 1.390174400806427, 'topk': 2.9648982429504396}
+
+Profiling glove / tiled_fused
+  Latency: 4.1870 ms
+  Peak allocated: 467.33 MiB
+  Setup: 45.638 ms
+  Stage timings: {'fused_similarity_topk': 4.026441, 'comparison_rebuild': 0.173636}
+
+Profiling glove / ivf
+  Latency: 3.3780 ms
+  Peak allocated: 456.67 MiB
+  Setup: 10407.801 ms
+  Stage timings: {'cluster_selection': 0.12949, 'cluster_scan': 3.227779, 'comparison_rebuild': 0.008045}
+
+Profiling glove / ivf_quantized
+  Latency: 0.6222 ms
+  Peak allocated: 594.29 MiB
+  Setup: 18571.539 ms
+  Stage timings: {'cluster_selection': 0.038882, 'query_grouping': 0.010158, 'cluster_scan': 0.119887, 'ivf_comparison_rebuild': 0.006779, 'threshold_extraction': 0.001829, 'query_quantization': 0.003645, 'int8_screening': 0.401406, 'fp32_verification': 0.01366, 'sparse_topk': 0.012481, 'overflow_fallback': 0.001693}
+
+Profiling sift / pytorch
+  Latency: 5.9184 ms
+  Peak allocated: 653.82 MiB
+  Setup: 48.938 ms
+  Stage timings: {'similarity': 1.9733248054981232, 'label_masking': 1.1684649538993837, 'topk': 2.801742413043976}
+
+Profiling sift / tiled_fused
+  Latency: 4.5673 ms
+  Peak allocated: 501.69 MiB
+  Setup: 49.937 ms
+  Stage timings: {'fused_similarity_topk': 4.421763, 'comparison_rebuild': 0.147538}
+
+Profiling sift / ivf
+  Latency: 1.8028 ms
+  Peak allocated: 492.76 MiB
+  Setup: 11090.244 ms
+  Stage timings: {'cluster_selection': 0.088453, 'cluster_scan': 1.694947, 'comparison_rebuild': 0.007234}
+
+Profiling sift / ivf_quantized
+  Latency: 0.5450 ms
+  Peak allocated: 624.87 MiB
+  Setup: 19074.305 ms
+  Stage timings: {'cluster_selection': 0.043462, 'query_grouping': 0.010151, 'cluster_scan': 0.088554, 'ivf_comparison_rebuild': 0.006708, 'threshold_extraction': 0.001843, 'query_quantization': 0.003333, 'int8_screening': 0.355035, 'fp32_verification': 0.010015, 'sparse_topk': 0.012665, 'overflow_fallback': 0.001691}
+
+PROFILING COMPLETE
+Results: /afs/andrew.cmu.edu/usr15/tparades/15418/project/results/profiling
+amortization.csv
+break_even.csv
+execution_breakdown.csv
+memory_breakdown.csv
+memory_usage.csv
+preprocessing.csv

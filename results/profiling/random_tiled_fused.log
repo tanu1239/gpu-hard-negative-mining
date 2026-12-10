@@ -1,0 +1,35 @@
+Tiled Fused CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/random_N100000_D128_C64_native_none_synthetic (B=32 N=100000 D=128, C=64)
+PROFILE_ALLOC|(void**)&d_queries|16384
+PROFILE_PEAK|16384
+PROFILE_ALLOC|(void**)&d_candidates|51200000
+PROFILE_PEAK|51216384
+PROFILE_ALLOC|(void**)&d_topk_scores|1280
+PROFILE_PEAK|51217664
+PROFILE_ALLOC|(void**)&d_query_labels|128
+PROFILE_PEAK|51217792
+PROFILE_ALLOC|(void**)&d_candidate_labels|400000
+PROFILE_PEAK|51617792
+PROFILE_ALLOC|(void**)&d_topk_indices|1280
+PROFILE_PEAK|51619072
+PROFILE_ALLOC|(void**)&w.partial_scores|500480
+PROFILE_PEAK|52119552
+PROFILE_ALLOC|(void**)&w.partial_indices|500480
+PROFILE_PEAK|52620032
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|52621312
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|52622592
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|52623872
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|52625152
+PROFILE_SETUP|input_transfer|5.140160
+B=32 N=100000 D=128 k=10
+Average latency: 0.4712 ms
+PROFILE_STAGE|fused_similarity_topk|0.443554
+PROFILE_STAGE|comparison_rebuild|0.017311
+First query indices: 25723 96669 69037 68573 40390 4989 17593 27301 99315 57221 
+First query scores: 0.361091 0.354138 0.348410 0.346806 0.343928 0.336956 0.331963 0.325160 0.323081 0.321818 
+Basic correctness checks: PASSED
+Exact top-k correctness: PASSED

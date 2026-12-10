@@ -1,0 +1,8 @@
+Data: /tmp/tparades/hnm_experiments/indexes/glove_N1183514_D128_C256_native_none_b7f91007ce03_padded (B=32 N=1183514 D=128, C=256)
+Bitonic Fused CUDA Hard-Negative Mining
+B=32 N=1183514 D=128 k=10
+Average latency: 160.1908 ms
+First query indices: 1167030 1042872 1079561 1041619 541647 1169240 483317 991335 476062 646600 
+First query scores: 0.569606 0.567615 0.566909 0.566586 0.562411 0.560201 0.550357 0.549904 0.548032 0.547772 
+Basic correctness checks: PASSED
+Exact top-k correctness: PASSED

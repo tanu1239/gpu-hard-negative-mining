@@ -1,0 +1,111 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/random_N100000_D128_C512_native_none_synthetic (B=32 N=100000 D=128, C=512)
+PROFILE_ALLOC|(void**)&d_queries|16384
+PROFILE_PEAK|16384
+PROFILE_ALLOC|(void**)&d_candidates|51200000
+PROFILE_PEAK|51216384
+PROFILE_ALLOC|(void**)&d_centroids|262144
+PROFILE_PEAK|51478528
+PROFILE_ALLOC|(void**)&d_query_labels|128
+PROFILE_PEAK|51478656
+PROFILE_ALLOC|(void**)&d_candidate_labels|400000
+PROFILE_PEAK|51878656
+PROFILE_ALLOC|(void**)&d_centroid_labels|2048
+PROFILE_PEAK|51880704
+PROFILE_ALLOC|(void**)&d_offsets|2052
+PROFILE_PEAK|51882756
+PROFILE_ALLOC|(void**)&d_probe_scores|512
+PROFILE_PEAK|51883268
+PROFILE_ALLOC|(void**)&d_probe_ids|512
+PROFILE_PEAK|51883780
+PROFILE_ALLOC|(void**)&d_scan_scores|5120
+PROFILE_PEAK|51888900
+PROFILE_ALLOC|(void**)&d_scan_indices|5120
+PROFILE_PEAK|51894020
+PROFILE_ALLOC|(void**)&d_topk_scores|1280
+PROFILE_PEAK|51895300
+PROFILE_ALLOC|(void**)&d_topk_indices|1280
+PROFILE_PEAK|51896580
+PROFILE_ALLOC|(void**)&d_counts|2048
+PROFILE_PEAK|51898628
+PROFILE_ALLOC|(void**)&d_starts|2052
+PROFILE_PEAK|51900680
+PROFILE_ALLOC|(void**)&d_cursor|2048
+PROFILE_PEAK|51902728
+PROFILE_ALLOC|(void**)&d_list|512
+PROFILE_PEAK|51903240
+PROFILE_ALLOC|&d_quant_candidates|12800000
+PROFILE_PEAK|64703240
+PROFILE_ALLOC|&d_quant_queries|4096
+PROFILE_PEAK|64707336
+PROFILE_ALLOC|(void**)&d_candidate_scales|400000
+PROFILE_PEAK|65107336
+PROFILE_ALLOC|(void**)&d_query_scales|128
+PROFILE_PEAK|65107464
+PROFILE_ALLOC|(void**)&d_candidate_errors|400000
+PROFILE_PEAK|65507464
+PROFILE_ALLOC|(void**)&d_query_errors|128
+PROFILE_PEAK|65507592
+PROFILE_ALLOC|(void**)&d_thresholds|128
+PROFILE_PEAK|65507720
+PROFILE_ALLOC|(void**)&w.partial_scores|1024
+PROFILE_PEAK|65508744
+PROFILE_ALLOC|(void**)&w.partial_indices|1024
+PROFILE_PEAK|65509768
+PROFILE_ALLOC|(void**)&m.scores[b]|512
+PROFILE_PEAK|65510280
+PROFILE_ALLOC|(void**)&m.indices[b]|512
+PROFILE_PEAK|65510792
+PROFILE_ALLOC|(void**)&m.scores[b]|512
+PROFILE_PEAK|65511304
+PROFILE_ALLOC|(void**)&m.indices[b]|512
+PROFILE_PEAK|65511816
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|65513096
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|65514376
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|65515656
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|65516936
+PROFILE_ALLOC|(void**)&d_exact_scores|1280
+PROFILE_PEAK|65518216
+PROFILE_ALLOC|(void**)&d_exact_indices|1280
+PROFILE_PEAK|65519496
+PROFILE_ALLOC|(void**)&d_survivor_indices|1048576
+PROFILE_PEAK|66568072
+PROFILE_ALLOC|(void**)&d_survivor_counts|128
+PROFILE_PEAK|66568200
+PROFILE_ALLOC|(void**)&d_survivor_scores|1048576
+PROFILE_PEAK|67616776
+PROFILE_SETUP|input_transfer|5.153408
+PROFILE_SETUP|candidate_quantization|0.210624
+PROFILE_STAGE|cluster_selection|0.047847
+PROFILE_STAGE|query_grouping|0.008715
+PROFILE_STAGE|cluster_scan|0.042002
+PROFILE_STAGE|ivf_comparison_rebuild|0.006668
+PROFILE_STAGE|threshold_extraction|0.001843
+PROFILE_STAGE|query_quantization|0.002765
+PROFILE_STAGE|int8_screening|0.051773
+PROFILE_STAGE|fp32_verification|0.013359
+PROFILE_STAGE|sparse_topk|0.012641
+PROFILE_STAGE|overflow_fallback|0.001679
+B=32 N=100000 D=128 k=10 C=512 nprobe=4 (largest cluster 240, 4 queries per scan pass)
+Average latency: 0.2029 ms
+  choose clusters 0.0478 ms | group 0.0087 ms | scan 0.0420 ms | merge 0.0067 ms
+  Sparse screening: 0.0518 ms
+  Sparse verification: 0.0134 ms
+  Sparse top-k (estimated): 0.0101 ms
+  Sparse pipeline: 0.0810 ms
+Total query-candidate pairs: 3200000
+Surviving pairs: 8872
+Survivor rate: 0.277250%
+Maximum survivors per query: 583
+Overflow queries: 0
+First query indices: 60603 93101 2998 41570 74896 83171 79821 48211 15292 76166 
+First query scores: 0.361091 0.354138 0.348410 0.346806 0.343928 0.336956 0.331963 0.325160 0.323081 0.321818 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)
+Average quantization error: 0.00640868
+Maximum quantization error: 0.01205427

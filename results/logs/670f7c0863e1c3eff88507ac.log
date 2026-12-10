@@ -1,0 +1,2 @@
+unsupported: second merge pass must fit in one 256-entry block (num_tiles * k <= ~6500)
+Data: /tmp/tparades/hnm_experiments/indexes/glove_N1183514_D128_C256_native_none_b7f91007ce03_padded (B=32 N=1183514 D=128, C=256)

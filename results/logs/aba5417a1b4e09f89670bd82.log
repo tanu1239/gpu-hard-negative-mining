@@ -1,0 +1,8 @@
+PyTorch Hard-Negative Mining
+GPU: NVIDIA GeForce RTX 2080
+PyTorch version: 2.5.1+cu124
+Dataset: /tmp/tparades/hnm_experiments/indexes/random_N100000_D128_C64_native_none_synthetic
+B=32 N=100000 D=128 k=5
+Average latency: 0.6546 ms
+First query indices: [25723, 96669, 69037, 68573, 40390]
+First query scores: [0.3610909581184387, 0.35413798689842224, 0.348410040140152, 0.34680646657943726, 0.3439283072948456]

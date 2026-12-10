@@ -1,0 +1,8 @@
+Tiled Fused CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/random_N250000_D128_C64_native_none_synthetic (B=32 N=250000 D=128, C=64)
+B=32 N=250000 D=128 k=10
+Average latency: 1.1453 ms
+First query indices: 44303 11282 209284 220090 135030 195965 55012 170349 208721 104423 
+First query scores: 0.385377 0.382543 0.361091 0.354138 0.353153 0.349327 0.348514 0.348410 0.348110 0.346806 
+Basic correctness checks: PASSED
+Exact top-k correctness: PASSED

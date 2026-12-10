@@ -1,0 +1,42 @@
+[
+  {
+    "experiment": "initial",
+    "total": 27,
+    "ok": 24,
+    "unsupported_configuration": 2,
+    "incorrect": 1
+  },
+  {
+    "experiment": "sweep",
+    "total": 190,
+    "ok": 158,
+    "unsupported_configuration": 32
+  },
+  {
+    "experiment": "end_to_end",
+    "total": 12,
+    "ok": 12
+  },
+  {
+    "experiment": "N_scaling",
+    "total": 72,
+    "ok": 70,
+    "unsupported_configuration": 2
+  },
+  {
+    "experiment": "k_scaling",
+    "total": 72,
+    "ok": 72
+  },
+  {
+    "experiment": "distribution",
+    "total": 12,
+    "ok": 12
+  },
+  {
+    "experiment": "overflow",
+    "total": 18,
+    "ok": 16,
+    "unsupported_configuration": 2
+  }
+]

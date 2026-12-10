@@ -1,0 +1,2 @@
+bitonic_fused.cu(76): warning #177-D: variable "myIdx" was declared but never referenced
+

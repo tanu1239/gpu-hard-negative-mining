@@ -1,0 +1,111 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/glove_N1183514_D100_C2048_native_none_b7f91007ce03 (B=32 N=1183514 D=100, C=2048)
+PROFILE_ALLOC|(void**)&d_queries|12800
+PROFILE_PEAK|12800
+PROFILE_ALLOC|(void**)&d_candidates|473405600
+PROFILE_PEAK|473418400
+PROFILE_ALLOC|(void**)&d_centroids|819200
+PROFILE_PEAK|474237600
+PROFILE_ALLOC|(void**)&d_query_labels|128
+PROFILE_PEAK|474237728
+PROFILE_ALLOC|(void**)&d_candidate_labels|4734056
+PROFILE_PEAK|478971784
+PROFILE_ALLOC|(void**)&d_centroid_labels|8192
+PROFILE_PEAK|478979976
+PROFILE_ALLOC|(void**)&d_offsets|8196
+PROFILE_PEAK|478988172
+PROFILE_ALLOC|(void**)&d_probe_scores|256
+PROFILE_PEAK|478988428
+PROFILE_ALLOC|(void**)&d_probe_ids|256
+PROFILE_PEAK|478988684
+PROFILE_ALLOC|(void**)&d_scan_scores|2560
+PROFILE_PEAK|478991244
+PROFILE_ALLOC|(void**)&d_scan_indices|2560
+PROFILE_PEAK|478993804
+PROFILE_ALLOC|(void**)&d_topk_scores|1280
+PROFILE_PEAK|478995084
+PROFILE_ALLOC|(void**)&d_topk_indices|1280
+PROFILE_PEAK|478996364
+PROFILE_ALLOC|(void**)&d_counts|8192
+PROFILE_PEAK|479004556
+PROFILE_ALLOC|(void**)&d_starts|8196
+PROFILE_PEAK|479012752
+PROFILE_ALLOC|(void**)&d_cursor|8192
+PROFILE_PEAK|479020944
+PROFILE_ALLOC|(void**)&d_list|256
+PROFILE_PEAK|479021200
+PROFILE_ALLOC|&d_quant_candidates|132553568
+PROFILE_PEAK|611574768
+PROFILE_ALLOC|&d_quant_queries|3584
+PROFILE_PEAK|611578352
+PROFILE_ALLOC|(void**)&d_candidate_scales|4734056
+PROFILE_PEAK|616312408
+PROFILE_ALLOC|(void**)&d_query_scales|128
+PROFILE_PEAK|616312536
+PROFILE_ALLOC|(void**)&d_candidate_errors|4734056
+PROFILE_PEAK|621046592
+PROFILE_ALLOC|(void**)&d_query_errors|128
+PROFILE_PEAK|621046720
+PROFILE_ALLOC|(void**)&d_thresholds|128
+PROFILE_PEAK|621046848
+PROFILE_ALLOC|(void**)&w.partial_scores|2048
+PROFILE_PEAK|621048896
+PROFILE_ALLOC|(void**)&w.partial_indices|2048
+PROFILE_PEAK|621050944
+PROFILE_ALLOC|(void**)&m.scores[b]|256
+PROFILE_PEAK|621051200
+PROFILE_ALLOC|(void**)&m.indices[b]|256
+PROFILE_PEAK|621051456
+PROFILE_ALLOC|(void**)&m.scores[b]|256
+PROFILE_PEAK|621051712
+PROFILE_ALLOC|(void**)&m.indices[b]|256
+PROFILE_PEAK|621051968
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|621053248
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|621054528
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|621055808
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|621057088
+PROFILE_ALLOC|(void**)&d_exact_scores|1280
+PROFILE_PEAK|621058368
+PROFILE_ALLOC|(void**)&d_exact_indices|1280
+PROFILE_PEAK|621059648
+PROFILE_ALLOC|(void**)&d_survivor_indices|1048576
+PROFILE_PEAK|622108224
+PROFILE_ALLOC|(void**)&d_survivor_counts|128
+PROFILE_PEAK|622108352
+PROFILE_ALLOC|(void**)&d_survivor_scores|1048576
+PROFILE_PEAK|623156928
+PROFILE_SETUP|input_transfer|46.258175
+PROFILE_SETUP|candidate_quantization|3.139584
+PROFILE_STAGE|cluster_selection|0.038882
+PROFILE_STAGE|query_grouping|0.010158
+PROFILE_STAGE|cluster_scan|0.119887
+PROFILE_STAGE|ivf_comparison_rebuild|0.006779
+PROFILE_STAGE|threshold_extraction|0.001829
+PROFILE_STAGE|query_quantization|0.003645
+PROFILE_STAGE|int8_screening|0.401406
+PROFILE_STAGE|fp32_verification|0.013660
+PROFILE_STAGE|sparse_topk|0.012481
+PROFILE_STAGE|overflow_fallback|0.001693
+B=32 N=1183514 D=100 k=10 C=2048 nprobe=2 (largest cluster 2626, 4 queries per scan pass)
+Average latency: 0.6222 ms
+  choose clusters 0.0389 ms | group 0.0102 ms | scan 0.1199 ms | merge 0.0068 ms
+  Sparse screening: 0.4014 ms
+  Sparse verification: 0.0137 ms
+  Sparse top-k (estimated): 0.0102 ms
+  Sparse pipeline: 0.4282 ms
+Total query-candidate pairs: 37872448
+Surviving pairs: 3168
+Survivor rate: 0.008365%
+Maximum survivors per query: 730
+Overflow queries: 0
+First query indices: 975891 513863 868713 908035 384640 953074 8224 685212 481870 1177045 
+First query scores: 0.569606 0.567615 0.566909 0.566585 0.562411 0.560201 0.550357 0.549904 0.548032 0.547772 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)
+Average quantization error: 0.00638484
+Maximum quantization error: 0.02120848

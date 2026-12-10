@@ -1,0 +1,60 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/random_N100000_D128_C64_native_none_synthetic (B=32 N=100000 D=128, C=64)
+PROFILE_ALLOC|(void**)&d_queries|16384
+PROFILE_PEAK|16384
+PROFILE_ALLOC|(void**)&d_candidates|51200000
+PROFILE_PEAK|51216384
+PROFILE_ALLOC|(void**)&d_centroids|32768
+PROFILE_PEAK|51249152
+PROFILE_ALLOC|(void**)&d_query_labels|128
+PROFILE_PEAK|51249280
+PROFILE_ALLOC|(void**)&d_candidate_labels|400000
+PROFILE_PEAK|51649280
+PROFILE_ALLOC|(void**)&d_centroid_labels|256
+PROFILE_PEAK|51649536
+PROFILE_ALLOC|(void**)&d_offsets|260
+PROFILE_PEAK|51649796
+PROFILE_ALLOC|(void**)&d_probe_scores|8192
+PROFILE_PEAK|51657988
+PROFILE_ALLOC|(void**)&d_probe_ids|8192
+PROFILE_PEAK|51666180
+PROFILE_ALLOC|(void**)&d_scan_scores|81920
+PROFILE_PEAK|51748100
+PROFILE_ALLOC|(void**)&d_scan_indices|81920
+PROFILE_PEAK|51830020
+PROFILE_ALLOC|(void**)&d_topk_scores|1280
+PROFILE_PEAK|51831300
+PROFILE_ALLOC|(void**)&d_topk_indices|1280
+PROFILE_PEAK|51832580
+PROFILE_ALLOC|(void**)&w.partial_scores|8192
+PROFILE_PEAK|51840772
+PROFILE_ALLOC|(void**)&w.partial_indices|8192
+PROFILE_PEAK|51848964
+PROFILE_ALLOC|(void**)&m.scores[b]|8192
+PROFILE_PEAK|51857156
+PROFILE_ALLOC|(void**)&m.indices[b]|8192
+PROFILE_PEAK|51865348
+PROFILE_ALLOC|(void**)&m.scores[b]|8192
+PROFILE_PEAK|51873540
+PROFILE_ALLOC|(void**)&m.indices[b]|8192
+PROFILE_PEAK|51881732
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|51883012
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|51884292
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|51885572
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|51886852
+PROFILE_SETUP|input_transfer|5.169312
+B=32 N=100000 D=128 k=10 C=64 nprobe=64 (largest cluster 1631)
+Average latency: 3.6991 ms
+  choose clusters 0.1347 ms | scan 3.5451 ms | merge 0.0080 ms
+PROFILE_STAGE|cluster_selection|0.134739
+PROFILE_STAGE|cluster_scan|3.545136
+PROFILE_STAGE|comparison_rebuild|0.007997
+First query indices: 25723 96669 69037 68573 40390 4989 17593 27301 99315 57221 
+First query scores: 0.361091 0.354138 0.348410 0.346806 0.343928 0.336956 0.331963 0.325160 0.323081 0.321818 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)

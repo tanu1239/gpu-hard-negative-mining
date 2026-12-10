@@ -1,0 +1,21 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/random_N100000_D128_C64_native_none_synthetic (B=32 N=100000 D=128, C=64)
+B=32 N=100000 D=128 k=10 C=64 nprobe=1 (largest cluster 1631, 4 queries per scan pass)
+Average latency: 0.2606 ms
+  choose clusters 0.0432 ms | group 0.0084 ms | scan 0.1006 ms | merge 0.0067 ms
+  Sparse screening: 0.0525 ms
+  Sparse verification: 0.0176 ms
+  Sparse top-k (estimated): 0.0102 ms
+  Sparse pipeline: 0.0848 ms
+Total query-candidate pairs: 3200000
+Surviving pairs: 9568
+Survivor rate: 0.299000%
+Maximum survivors per query: 564
+Overflow queries: 0
+First query indices: 25723 96669 69037 68573 40390 4989 17593 27301 99315 57221 
+First query scores: 0.361091 0.354138 0.348410 0.346806 0.343928 0.336956 0.331963 0.325160 0.323081 0.321818 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)
+Average quantization error: 0.00640868
+Maximum quantization error: 0.01205427

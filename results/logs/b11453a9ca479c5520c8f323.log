@@ -1,0 +1,8 @@
+Tiled Fused CUDA Hard-Negative Mining
+Data: /tmp/tparades/hnm_experiments/indexes/glove_N10000_D100_C256_native_none_b7f91007ce03 (B=32 N=10000 D=100, C=256)
+B=32 N=10000 D=100 k=10
+Average latency: 0.0599 ms
+First query indices: 8941 5630 2577 2580 8619 6864 5620 3899 7962 6845 
+First query scores: 0.506763 0.499517 0.491603 0.490754 0.481313 0.470777 0.467117 0.465340 0.460717 0.455212 
+Basic correctness checks: PASSED
+Exact top-k correctness: PASSED
