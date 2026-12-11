@@ -1,0 +1,405 @@
+\documentclass{article}
+\usepackage{graphicx} % Required for inserting images
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage[letterpaper,margin=1in]{geometry}
+% standard float settings: avoid half-empty pages without shrinking any spacing
+\renewcommand{\topfraction}{0.85}
+\renewcommand{\textfraction}{0.15}
+\renewcommand{\floatpagefraction}{0.7}
+
+\title{GPU-Accelerated Hard-Negative Mining for Contrastive Learning}
+\author{William Li (wl4), Tanush Paradeshi (tparades)}
+\date{December 2026}
+
+\begin{document}
+
+\maketitle
+
+\noindent\textbf{Project page:} \texttt{https://tanu1239.github.io/gpu-hard-negative-mining/}
+
+\section{Summary}
+We implemented GPU hard negative mining in CUDA, and compared our implementation against a PyTorch baseline on random embeddings, GloVe word embeddings, and SIFT image descriptors. We ran our experiments on NVIDIA GeForce RTX 2080 GPUs on the GHC machines. We built our optimizations on top of a naive CUDA implementation, applying shared memory tiling, register tiling, kernel fusion, and warp level top k selection. Our final kernel, called Tiled Fused, avoids materializing the $B \times N$ similarity matrix and outperforms PyTorch by $1.29$--$1.61\times$. We then implemented an approximate inverted file (IVF) index based on K-means clustering, which achieves $2.92\times$ and $4.99\times$ speedups on GloVe and SIFT while returning about $97\%$ of the true top-$k$ hard negatives, but is slower than PyTorch on unstructured random data. For our last optimization, we developed a quantized pruning method that uses IVF to obtain a similarity threshold for each query, screens all candidates with INT8 Tensor Core operations (which are a lot faster than multiplying floats), and verifies the surviving candidates in FP32. This method returns exact results and achieves speedups of $3.27\times$, $10.89\times$, and $10.88\times$ over PyTorch on Random, GloVe, and SIFT respectively, at the cost of some preprocessing.
+
+\section{Background}
+\subsection{Hard Negative Mining}
+
+Hard negative mining is a technique used in contrastive learning and metric learning to identify samples that are difficult for a model to distinguish. Hard negative mining selects samples among candidates that belong to a different class from a given query but have high similarity to the query in the embedding space. Training on these samples can help models learn more discriminative embedding representations.
+
+However, identifying hard negatives requires searching through a potentially large collection of candidate embeddings. As the number of candidates, number of queries, and embedding dimension increase, this search becomes computationally expensive. Our project focuses on accelerating this operation using GPU parallelization, memory access optimizations, cluster-based indexing and quantized pruning.
+
+\subsection{Problem Formulation}
+
+Given a query embedding matrix $Q \in \mathbb{R}^{B \times D}$ and a candidate embedding matrix $X \in \mathbb{R}^{N \times D}$, with B queries and N candidates each with D-dimensional embeddings respectively, our objective is to find the $k$ most similar candidates with different class labels for each query where k is the desired number of hard negatives per query.
+
+The query and candidate embeddings are normalized to unit length, allowing cosine similarity to be computed directly as a dot product. The similarity matrix between queries and candidates $S \in \mathbb{R}^{B \times N}$ is therefore given by
+
+\[
+S = QX^\top, \qquad S_{ij} = q_i^\top x_j = \sum_{d=1}^{D} Q_{id}X_{jd}.
+\]
+
+Each query and candidate is associated with a class label, represented by arrays $L_Q$ and $L_X$, respectively. Candidates with the same label as the query are excluded from selection by setting their similarity scores to negative infinity.
+
+The final operation selects the $k$ highest-scoring valid candidates for each query. Assuming at least $k$ valid candidates exist per query, the outputs are a score matrix $V \in \mathbb{R}^{B \times k}$ and an index matrix $I \in \mathbb{Z}^{B \times k}$, containing the similarity scores and candidate indices of the selected hard negatives, respectively.
+
+\subsection{Computational Bottlenecks and Opportunities for Parallelization}
+
+Computing similarities between all queries and candidates requires $O(BND)$ arithmetic operations. A conventional implementation also materializes the full $B\times N$ similarity matrix ($4BN$ bytes in FP32), which must be written to global memory and read back for label masking and top-$k$ selection.
+
+The workload is highly parallel: every query-candidate dot product is independent, and each query and candidate embedding is reused across many dot products, which makes shared-memory and register tiling effective. Top-$k$ selection depends on the whole candidate set, but the candidates can be split into tiles whose local top-$k$ results are computed independently and merged afterwards; fusing this with similarity computation and label masking avoids materializing the similarity matrix. These optimizations still compute every similarity, so for large candidate sets further gains require reducing the number of expensive FP32 dot products.
+
+
+\section{Approach}
+
+Our approach consists of three major stages: optimizing exact hard negative mining through CUDA parallelization and kernel fusion, reducing the search space through IVF indexing, and reducing the number of FP32 similarity computations through quantized candidate pruning. We began with PyTorch and naive CUDA implementations to establish performance baselines and identify opportunities for optimization.
+
+\subsection{Baseline Implementations}
+
+\textbf{PyTorch Baseline.} Our PyTorch implementation serves as a reference for performance and correctness. It performs matrix multiplication between the query and candidate embedding matrices, masks candidates with matching class labels, and uses \texttt{torch.topk} to select the $k$ highest-scoring candidates for each query. Even though PyTorch uses highly optimized GPU libraries for these operations, the full $B \times N$ similarity matrix must be materialized in global memory and subsequently accessed during masking and top-$k$ selection. This creates opportunities for optimization through kernel fusion of the similarity and top-$k$ selection methods and reduced intermediate memory usage.
+
+\textbf{Naive CUDA Implementation.} Our initial CUDA implementation consists of two separate kernels for similarity computation and top-$k$ selection. The similarity kernel assigns one thread to each query-candidate pair, with each thread sequentially computing a $D$-dimensional dot product, applying label masking, and writing the resulting score to global memory. The top-$k$ kernel assigns one thread to each query to sequentially search the corresponding row of the similarity matrix.
+
+The naive implementation has several limitations. During similarity computation, threads repeatedly load the same embedding values from global memory without data reuse. Adjacent threads also access different candidate vectors, resulting in strided memory accesses. Additionally, assigning only one thread per query during top-$k$ selection significantly limits GPU utilization, particularly when $B$ is small. These limitations motivate our subsequent optimizations to both similarity computation and top-$k$ selection.
+
+\subsection{Exact CUDA Optimizations}
+
+\subsubsection{Shared-Memory and Register Tiling}
+
+Our first set of optimizations focused on improving memory locality during similarity computation. Since each query embedding is compared against multiple candidate embeddings and vice versa, there is substantial potential for data reuse across dot products. We introduced shared-memory tiling to partition the similarity computation into tiles of queries and candidates. Threads within each block cooperatively load query and candidate embedding values into shared memory and reuse them across multiple similarity computations, reducing redundant global memory accesses.
+
+We subsequently introduced register tiling, allowing each thread to compute multiple complete dot products rather than a single dot product. Each thread maintains multiple similarity accumulators in registers and reuses embedding values loaded from shared memory across these computations. This reduces shared-memory accesses and increases instruction-level parallelism. However, increasing the number of similarity computations assigned to each thread also increases register pressure, potentially reducing GPU occupancy. Similarly, larger shared-memory tiles can improve data reuse but increase shared-memory consumption and synchronization overhead.
+
+Although these optimizations improve the efficiency of similarity computation, they still require storing the full similarity matrix in global memory and performing top-$k$ selection separately.
+
+\subsubsection{Kernel Fusion and Parallel Top-$k$ Selection}
+
+To eliminate the intermediate similarity matrix, we investigated fused implementations that perform similarity computation, label masking, and local top-$k$ selection within the same kernel. We partition the candidate set into tiles, independently compute the local top-$k$ candidates within each tile, and write only these partial results to global memory (instead of all $BN$ similarities). A subsequent kernel combines the partial results to reconstruct the global top-$k$.
+
+This approach preserves exactness because a candidate that does not belong to the local top-$k$ of its tile cannot belong to the global top-$k$. For a candidate tile size of $T$, the number of intermediate score-index pairs is
+
+\[
+Bk\left\lceil \frac{N}{T} \right\rceil,
+\]
+
+rather than storing all $BN$ similarity scores. When $k$ is significantly smaller than $T$, this substantially reduces intermediate memory usage and global memory traffic.
+
+We then explored several strategies for parallelizing top-$k$ selection, including bitonic sorting and warp-level reductions. Bitonic sorting uses a structured sequence of parallel compare-and-exchange operations to sort values (we then take the top-$k$ highest), while warp-level reductions allow threads to exchange scores and indices directly using shuffle instructions such that the largest $k$ values are found. Warp-level operations reduce the need for shared-memory communication and block-wide synchronization.
+
+Our intermediate implementations included versions of Bitonic Fused, Warp Fused, Tiled Bitonic Warp, and Tiled Warp Bitonic. These implementations explored different combinations of tiling, local top-$k$ selection, and global top-$k$ reconstruction. We analyzed trade-offs between these approaches such as overhead, synchronization requirements, register usage, and memory traffic. These iterations informed the design of our final tiled fused implementation.
+
+\subsubsection{Final Tiled Fused Implementation}
+
+Our final exact implementation uses a two-dimensional grid of $\lceil B/32 \rceil \times \lceil N/256 \rceil$ thread blocks, each containing 256 threads (8 warps). Each block processes 32 queries and 256 candidates, with each warp assigned four queries. The 32 query embeddings are loaded into shared memory once, while the candidate embeddings are loaded in eight passes of 32 candidates each to limit shared-memory usage. During each pass, each lane computes four dot products against its assigned candidate, reusing each loaded candidate value across all four computations. So each thread computes and retains 32 similarity scores in registers across the eight passes.
+
+\textbf{Shared-Memory Bank Conflicts.} During similarity computation, neighboring lanes access the same embedding dimension of different candidate vectors. Since the shared-memory array has a row stride of 128, a conventional layout would cause all 32 lanes to access the same memory bank. So we perform XOR swizzling, storing dimension $d$ of candidate row $r$ at column $d \oplus r$. This distributes simultaneous accesses across different memory banks.
+
+\textbf{Prefetching.} We prefetch the next pass's candidate embeddings from global memory into registers before computing the current pass's similarities, providing opportunities to overlap memory access latency with computation.
+
+\textbf{Local Top-$k$ Selection.} After all eight passes, each lane holds eight scores per query. Each lane identifies its highest remaining score, followed by a warp-level maximum reduction to identify the best candidate across the entire tile. The winner is broadcast to all lanes, written into global memory by lane zero, and removed from its owner's register array. Repeating this process $k$ times produces the local top-$k$ without block-wide synchronization during selection.
+
+\textbf{Global Top-$k$ Reconstruction.} The partial top-$k$ lists are combined using a hierarchical reduction. Each block loads a group of lists belonging to a single query into shared memory and repeatedly selects the maximum using thread-local, warp-level, and cross-warp reductions. To accommodate large candidate sets, the number of lists assigned to each block is limited by a 47 KB shared-memory budget. When multiple reduction stages are required, two alternating intermediate buffers are used until a single top-$k$ list remains for each query.
+
+\subsection{IVF-Based Hard Negative Mining}
+
+Although our final tiled fused implementation improves the efficiency of exhaustive search, it still computes all $BN$ query-candidate similarities. To reduce the computational workload, we created a K-means clustering based inverted file (IVF) index method that partitions the candidate embeddings into clusters and restricts the search to a subset of these clusters for each query.
+
+\textbf{Index Construction.} During preprocessing, we perform K-means clustering on a random sample of the candidate embeddings using typical Lloyd's algorithm. Once the initial centroids are obtained, we assign all candidates to their nearest centroid and recompute the centroids using the full cluster memberships. Candidates are then reordered by cluster membership so that all embeddings belonging to the same cluster occupy contiguous locations in memory to allow the GPU to access members of a given cluster directly.
+
+\textbf{Cluster Selection.} For each query, we compute its dot product with all $C$ centroids and select the \texttt{nprobe} highest-scoring centroids. We reuse our final tiled fused implementation for this operation, treating the centroids as candidate embeddings and replacing $k$ with \texttt{nprobe}. Since $C$ is significantly smaller than $N$, this stage requires substantially fewer similarity computations than exhaustive search.
+
+\textbf{Parallel Cluster Scanning.} Since many queries probe the same cluster, we group the scan by cluster rather than by query. After cluster selection, we count how many queries chose each cluster and use a prefix sum to give each cluster a contiguous list of the queries that probe it. We then launch one 256 thread block per cluster. Each block loads up to four of its queries into shared memory at a time, and the eight warps split the cluster's candidates: each warp loads four candidates into registers, with each lane holding four consecutive dimensions via one coalesced \texttt{float4} load, and scores them against every query in the pass, combining partial dot products with warp shuffle reductions. Each candidate is therefore read from global memory once per pass rather than once per query. The scores are stored in shared memory. One warp per query then repeatedly selects and removes the highest remaining score to obtain that query's local top-$k$ for the cluster, and we combine each query's \texttt{nprobe} lists using the same merge kernel as Tiled Fused.
+
+\textbf{Workload and Accuracy Trade-offs.} Assuming C approximately balanced clusters, each query examines roughly $N \cdot \texttt{nprobe}/C$ candidates, reducing the computational complexity of similarity computation from $O(BND)$ to approximately
+
+\[
+O\left(BD\left(C+\frac{N \cdot \texttt{nprobe}}{C}\right)\right).
+\]
+
+Increasing \texttt{nprobe} generally improves retrieval accuracy by searching more clusters but increases work. Increasing $C$ reduces the average cluster size but increases the cost of centroid selection. Also, unequal cluster sizes introduce workload imbalance between thread blocks, and the shared-memory allocation for cluster scanning is determined by the largest cluster. Consequently, the optimal combination of $C$ and \texttt{nprobe} depends on both the distribution of the candidate embeddings and the desired retrieval accuracy.
+
+Unlike our previous implementations, IVF does not guarantee exact top-$k$ retrieval because relevant candidates may belong to clusters that are not searched.
+
+\subsection{Quantized Pruning}
+
+To overcome the accuracy limitations of IVF, we developed a quantized pruning implementation that uses IVF to establish an initial similarity threshold, INT8 Tensor Core operations to screen all candidates, and FP32 computations to verify the surviving candidates.
+
+\textbf{Threshold Generation.} We first perform IVF search and use the $k$-th highest retrieved similarity score as a threshold $\tau_q$ for each query. Since IVF searches a subset of the candidates, $\tau_q$ is a lower bound on the true $k$-th highest similarity score. Any candidate with a similarity below this threshold can therefore be safely discarded.
+
+\textbf{Quantization.} Each embedding $x$ is independently quantized into signed 8-bit integers using a per-vector scale:
+
+\[
+s_x = \frac{\max_d |x_d|}{127}, \qquad
+z_{x,d} = \operatorname{round}(x_d/s_x).
+\]
+
+We also store the reconstruction error $\epsilon_x = \|x-s_xz_x\|_2$. Each warp quantizes one embedding, using warp-level reductions to compute the scale and reconstruction error. Candidates are quantized during preprocessing, while queries are quantized at runtime.
+
+\textbf{Pruning Bound.} Let $\hat{q}=s_qz_q=q+e_q$ and $\hat{x}=s_xz_x=x+e_x$ denote the reconstructed embeddings. Expanding their dot product gives
+
+\[
+\hat{q}^{\top}\hat{x}
+= q^{\top}x + q^{\top}e_x + e_q^{\top}x + e_q^{\top}e_x.
+\]
+
+Since the original embeddings have unit norm, the Cauchy--Schwarz inequality gives
+
+\[
+|\hat{q}^{\top}\hat{x}-q^{\top}x|
+\leq \epsilon_q+\epsilon_x+\epsilon_q\epsilon_x.
+\]
+
+We can therefore discard a candidate whenever
+
+\[
+s_qs_x(z_q^{\top}z_x)+\epsilon_q+\epsilon_x+\epsilon_q\epsilon_x < \tau_q.
+\]
+
+This allows candidates to be eliminated using INT8 dot products without computing their FP32 similarities. Small numerical tolerances ($10^{-5}$) are included to account for floating-point rounding.
+
+\textbf{Tensor Core Screening.} Each block processes 32 queries and 256 candidates in four passes of 64 candidates. Each warp computes a $16\times16$ similarity tile using four \texttt{mma.sync.aligned.m8n8k16} instructions per 16 embedding dimensions, multiplying INT8 operands and accumulating INT32 results. We also use XOR-swizzled shared-memory layouts (to reduce bank conflicts, as described
+  in the tiled fused implementation), retain query fragments in registers, and prefetch subsequent candidate fragments (to hide memory latency). The resulting integer dot products are rescaled and evaluated against the pruning bound.
+
+\textbf{Sparse Candidate Compaction.} Surviving candidate indices are written into per-query sparse buffers. Groups of four lanes assigned to the same query use bit masks, population counts, and prefix sums to determine their output positions. A single atomic addition reserves space for the group's surviving candidates, reducing atomic contention and avoiding materialization of a dense similarity matrix.
+
+\textbf{FP32 Verification and Top-$k$ Selection.} Each surviving candidate is assigned a warp to compute its FP32 similarity with the corresponding query. A subsequent kernel assigns one block per query to select the final top-$k$ from these verified scores. Each sparse buffer has a capacity of 8192 candidates. If this capacity is exceeded, the corresponding query just falls back to an exhaustive FP32 computation and search to preserve correctness.
+
+\section{Results}
+
+\subsection{Experimental Setup}
+
+All experiments were conducted on an NVIDIA GeForce RTX 2080 GPU with 8 GB of device memory using the GHC machines. Our CUDA implementations were compiled using CUDA 11.7 with the \texttt{-O3} optimization flag and the \texttt{sm\_75} architecture target.
+
+\textbf{Datasets.} We evaluated our implementations on three datasets: randomly generated embeddings, GloVe word embeddings, and SIFT image descriptors. These datasets allow us to evaluate performance across different embedding distributions, candidate set sizes, and embedding dimensions. All embeddings were normalized to unit length.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lrr}
+\hline
+Dataset & Candidates ($N$) & Dimensions ($D$) \\
+\hline
+Random & 100,000 & 128 \\
+GloVe & 1,183,514 & 100 \\
+SIFT & 1,000,000 & 128 \\
+\hline
+\end{tabular}
+\caption{Datasets used for performance evaluation.}
+\label{tab:datasets}
+\end{table}
+
+\textbf{Performance Measurement.} Unless otherwise specified, experiments were conducted with $B=32$ queries and $k=10$ negatives per query. Each experiment consisted of 20 warmup iterations followed by 100 timed iterations, with execution time measured using CUDA events. Reported mining latencies exclude preprocessing and host-to-device transfers. Preprocessing costs are evaluated separately to determine their impact on amortized performance.
+
+\textbf{Correctness and Recall.} We evaluate retrieval accuracy against exhaustive CPU search using Recall@$k$, defined as the fraction of returned candidates whose true similarity scores reach the ground-truth $k$-th highest similarity score, averaged across all queries. This score-based comparison accommodates ties between candidates. Speedups are reported relative to the PyTorch baseline.
+
+\subsection{Exact Optimization Progression}
+
+Figure~\ref{fig:optimization_progression} shows the performance of our successive exact CUDA implementations across the three datasets. For this experiment, GloVe embeddings were zero-padded to 128 dimensions to accommodate the dimensionality constraints of our earlier implementations.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{optimize_progress.png}
+    \caption{Mining latency across successive exact CUDA implementations on a logarithmic scale. Unsupported configurations and implementations that failed correctness checks are omitted.}
+    \label{fig:optimization_progression}
+\end{figure}
+
+Compared to the naive CUDA implementation, shared memory tiling reduced latency by factors of $1.21$--$1.30\times$ and register tiling reduced latency by $1.43$--$1.69\times$. However, these implementations remained significantly slower than PyTorch, as they still materialized the full similarity matrix and relied on a poorly parallelized top-$k$ selection stage.
+
+Introducing kernel fusion and parallel top-$k$ selection further reduced execution time. The largest improvement occurred when combining tiled similarity computation with warp-level top-$k$ selection, reducing latency by approximately an order of magnitude relative to Warp Fused across all three datasets. This demonstrates the importance of optimizing both similarity computation and candidate selection.
+
+Our final tiled fused implementation achieved speedups of $61.17\times$, $71.79\times$, and $53.47\times$ over naive CUDA on Random, GloVe, and SIFT, respectively. More importantly, it outperformed the highly optimized PyTorch baseline by factors of $1.39\times$, $1.21\times$, and $1.29\times$. Note that the GloVe speedup is measured on the zero padded $D=128$ embeddings. At its native $D=100$, our implementation achieves a $1.61\times$ speedup. These improvements motivate using the final tiled fused implementation as a building block for our subsequent IVF and quantized pruning approaches.
+
+\subsection{IVF Parameter Selection}
+
+We evaluated different combinations of cluster count $C$ and \texttt{nprobe} on different datasets to determine their effects on mining latency and retrieval accuracy. For Random, we tested $C\in\{64,128,256,512\}$, while for GloVe and SIFT, we tested $C\in\{256,512,1024,2048\}$. We varied \texttt{nprobe} from 1 to 128 in powers of two, subject to implementation constraints.
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{ivfrecallnprobe.png}
+    \caption{Effect of cluster count and probe count on IVF retrieval accuracy.}
+    \label{fig:ivf_recall}
+\end{figure}
+
+\begin{figure}[htbp]
+    \centering
+    \includegraphics[width=\linewidth]{ivflatencynprobe.png}
+    \caption{Effect of cluster count and probe count on IVF mining latency.}
+    \label{fig:ivf_latency}
+\end{figure}
+
+For standalone IVF, we selected the fastest configuration achieving a Recall@$k$ of at least 0.95. For quantized pruning, we selected the fastest configuration achieving a recall of 1.0. The selected parameters are shown in Table~\ref{tab:ivf_parameters}.
+
+\begin{table}[htbp]
+\centering
+\begin{tabular}{lrrrr}
+\hline
+& \multicolumn{2}{c}{IVF} & \multicolumn{2}{c}{Quantized Pruning} \\
+Dataset & $C$ & \texttt{nprobe} & $C$ & \texttt{nprobe} \\
+\hline
+Random & 128 & 128 & 512 & 4 \\
+GloVe & 2048 & 128 & 2048 & 2 \\
+SIFT & 2048 & 64 & 2048 & 1 \\
+\hline
+\end{tabular}
+\caption{Selected cluster counts and probe counts for each dataset.}
+\label{tab:ivf_parameters}
+\end{table}
+
+Standalone IVF requires searching a substantially larger fraction of clusters on Random than on GloVe or SIFT to achieve high recall. In fact, the selected Random configuration searches all 128 clusters, eliminating the computational advantage of approximate search.
+
+Quantized pruning achieves a recall of 1.0 across all successful configurations and requires substantially smaller probe counts for optimal performance. Increasing \texttt{nprobe} improves the initial threshold and reduces the number of candidates requiring FP32 verification, but increases the cost of threshold generation. The selected configurations balance these competing costs.
+
+\subsection{End-to-End Performance}
+Using the parameters selected in the previous section, we compare the performance of PyTorch, Tiled Fused, IVF, and Quantized Pruning across all three datasets in Figure~\ref{fig:e2e} and Table~\ref{tab:end_to_end}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{e2e_combined.png}
+  \caption{End-to-end comparison of the four final implementations with $B=32$
+and $k=10$, on logarithmic scales. (a) Mining latency. (b) Speedup over PyTorch
+(dashed line); bars below the line are slower than PyTorch.}
+  \label{fig:e2e}
+\end{figure}
+
+\textbf{Exact CUDA Performance.} Our final tiled fused implementation achieves speedups of $1.39\times$, $1.61\times$, and $1.29\times$ over PyTorch on Random, GloVe, and SIFT, respectively. These improvements demonstrate that combining similarity computation, label masking, and local top-$k$ selection within a single kernel can outperform separate highly optimized GPU operations by reducing intermediate memory traffic.
+
+\textbf{Approximate IVF Performance.} IVF achieves speedups of $2.92\times$ and $4.99\times$ on GloVe and SIFT, with recalls of 0.9656 and 0.9781, respectively. However, on Random, IVF is approximately $2.13\times$ slower than PyTorch. The selected configuration for Random searches all 128 clusters, as configurations searching fewer clusters did not achieve our target recall of 0.95. Consequently, IVF introduces additional cluster selection and scanning overhead without reducing the number of candidate similarity computations. This demonstrates the dependence of approximate search performance on the underlying embedding distribution.
+
+\textbf{Quantized Pruning Performance.} Our quantized implementation achieves speedups of $3.27\times$, $10.89\times$, and $10.88\times$ on Random, GloVe, and SIFT, respectively, while achieving a measured recall of 1.0 across all three datasets. Unlike standalone IVF, quantized pruning requires searching only a small number of clusters to establish an initial threshold. The remaining candidates can then be screened using INT8 Tensor Core operations, reducing the number of FP32 similarity computations. The larger speedups on GloVe and SIFT reflect the greater effectiveness of pruning on structured embedding distributions.
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{tabular}{lrrrrrr}
+\hline
+& \multicolumn{2}{c}{Random} & \multicolumn{2}{c}{GloVe} & \multicolumn{2}{c}{SIFT} \\
+Implementation & ms & Recall & ms & Recall & ms & Recall \\
+\hline
+PyTorch & 0.6595 & 1.0000 & 6.7866 & 1.0000 & 5.9301 & 1.0000 \\
+Tiled Fused & 0.4734 & 1.0000 & 4.2113 & 1.0000 & 4.5920 & 1.0000 \\
+IVF & 1.4035 & 1.0000 & 2.3238 & 0.9656 & 1.1894 & 0.9781 \\
+Quantized & \textbf{0.2019} & 1.0000 & \textbf{0.6232} & 1.0000 & \textbf{0.5450} & 1.0000 \\
+\hline
+\end{tabular}
+\caption{Mining latency and Recall@$k$ across the four final implementations with $B=32$ and $k=10$. The lowest latency for each dataset is highlighted in bold.}
+\label{tab:end_to_end}
+\end{table}
+
+\subsection{Scalability}
+We evaluate the scalability of our implementations by varying the number of queries $B$, candidate set size $N$, embedding dimension $D$, and number of retrieved negatives $k$, while holding the remaining parameters fixed. Figure~\ref{fig:scaling} shows the effect of $N$, $k$, and $B$.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.85\linewidth]{scaling.png}
+  \caption{Mining latency as the problem size changes, with all other parameters at their defaults
+  ($B=32$, $k=10$, full dataset). Top: number of candidates $N$. Middle: negatives per query $k$.
+  Bottom: queries per batch $B$ on Random ($N=100$K), shown as total latency and as time per query;
+  the dotted line marks the default $B=32$. Open circles mark Quantized Pruning runs where some
+  queries overflowed the survivor buffer and fell back to an exhaustive scan.}
+  \label{fig:scaling}
+\end{figure}
+
+\textbf{Query Count ($B$).} Our tiled fused implementation exhibits relatively constant latency for $B\leq32$, since each query tile accommodates up to 32 queries. Increasing $B$ within this range improves utilization of the existing thread blocks without increasing the number of query tiles. Beyond this point, latency increases approximately linearly. Quantized pruning exhibits similar behavior, as increasing $B$ allows more queries to be processed in parallel, improving GPU utilization and query throughput. However, at $B=256$ on GloVe, sparse-buffer overflow results in expensive exhaustive FP32 fallback computations, substantially increasing latency.
+
+\textbf{Candidate Set Size ($N$).} PyTorch and Tiled Fused exhibit approximately linear latency growth as the candidate set increases. Quantized pruning scales more efficiently, achieving a speedup of $6.78\times$ over PyTorch on Random at $N=10^6$, compared to $3.27\times$ at $N=10^5$. However, on smaller GloVe and SIFT candidate sets, insufficient initial thresholds can result in sparse-buffer overflow and expensive fallback computations. Standalone IVF grows faster than linearly on Random (from 10.4 ms at $N=5\times10^5$ to 39.4 ms at $N=10^6$) because the cluster count remains fixed while cluster sizes increase.
+
+\textbf{Embedding Dimension ($D$).} Increasing the embedding dimension increases the computational cost of similarity computation. On Random, Tiled Fused latency increases from 0.1837 ms to 0.4725 ms as $D$ increases from 16 to 128, while quantized pruning latency increases from 0.1223 ms to 0.2024 ms. PyTorch supports larger embedding dimensions, whereas our custom implementations are limited to $D\leq128$.
+
+\textbf{Number of Negatives ($k$).} PyTorch latency remains relatively constant as $k$ increases, while Tiled Fused latency increases substantially due to its repeated maximum reductions. On GloVe, increasing $k$ from 1 to 100 increases Tiled Fused latency from 3.2824 ms to 18.8761 ms. Quantized pruning is also affected by increasing $k$, since a lower initial similarity threshold allows more candidates to survive screening, but it still remains faster than PyTorch across all tested values of $k$ on GloVe and SIFT.
+
+\subsection{Execution Time Breakdown}
+
+Figure~\ref{fig:breakdown} shows the share of mining time spent in each stage of the four implementations. Top-$k$ selection is the largest component of PyTorch's execution time, motivating our fused approach. For IVF, searching the selected clusters dominates execution time, accounting for over 80\% of the measured time across all three datasets. In contrast, quantized pruning spends most of its execution time computing INT8 similarities and applying the pruning bound in GloVe and SIFT, with relatively little time spent on FP32 verification and final top-$k$ selection.
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\linewidth]{breakdown.png}
+  \caption{Share of mining time spent in each stage ($B=32$, $k=10$). For Quantized Pruning,
+  IVF threshold covers cluster selection, query grouping, the cluster scan, its merge and
+  threshold extraction.}
+  \label{fig:breakdown}
+\end{figure}
+
+\subsection{Memory Usage}
+
+\begin{table}[htbp]
+\centering
+\small
+\begin{minipage}[t]{0.48\linewidth}
+\centering
+\begin{tabular}{lrrr}
+\hline
+Implementation & Random & GloVe & SIFT \\
+\hline
+PyTorch & 72.77 & 646.80 & 653.82 \\
+Tiled Fused & 50.19 & 467.33 & 501.69 \\
+IVF & 49.75 & 457.50 & 493.49 \\
+Quantized Pruning & 64.48 & 594.29 & 624.87 \\
+\hline
+\end{tabular}
+\caption{Peak allocated GPU memory (MiB) across the four implementations.}
+\label{tab:memory}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\linewidth}
+\centering
+\begin{tabular}{lrrr}
+\hline
+Implementation & Random & GloVe & SIFT \\
+\hline
+PyTorch & 0.005 & 0.046 & 0.049 \\
+Tiled Fused & 0.005 & 0.046 & 0.050 \\
+IVF & 2.723 & 17.925 & 19.328 \\
+Quantized Pruning & 4.516 & 18.572 & 19.074 \\
+\hline
+\end{tabular}
+\caption{Initial setup time (seconds), including preprocessing and GPU initialization of the data.}
+\label{tab:preprocessing}
+\end{minipage}
+\end{table}
+
+\begin{figure}[!t]
+  \centering
+  \includegraphics[width=\linewidth]{memory.png}
+  \caption{GPU memory allocated by each implementation, split by allocation. Every implementation
+  stores the FP32 candidate embeddings; PyTorch additionally materializes the $B \times N$
+  similarity matrix and label mask, and Quantized Pruning stores an INT8 copy of the candidates.}
+  \label{fig:memory}
+\end{figure}
+
+Tiled Fused and IVF reduce memory consumption by avoiding materialization of the full $B\times N$ similarity matrix. Quantized Pruning requires additional memory to store INT8 candidate embeddings and sparse survivor buffers, but still consumes less memory than PyTorch across all three datasets (Figure~\ref{fig:memory}).
+
+\subsection{Preprocessing and Amortization}
+
+Unlike PyTorch and Tiled Fused, IVF and Quantized Pruning require preprocessing to construct the clustered candidate layout. Quantized Pruning additionally requires candidate quantization.
+
+
+
+Let $Q$ denote the total number of queries processed before rebuilding the candidate index. The amortized execution time per query is
+\[
+T_{\mathrm{amortized}}(Q)=\frac{T_{\mathrm{setup}}}{Q}+\frac{T_{\mathrm{mining}}}{B}.
+\]
+
+With $B=32$, Quantized Pruning becomes faster than PyTorch after approximately 316,000 queries on Random, 96,000 queries on GloVe, and 113,000 queries on SIFT. Thus, the benefits of preprocessing are most significant when the same candidate embeddings are reused across many mining operations.
+
+\subsection{Limitations}
+
+\textbf{Preprocessing Overhead.} Our reported mining speedups exclude preprocessing costs. As shown in the amortization analysis, IVF and Quantized Pruning require substantial reuse of the candidate index to justify their initial setup costs. This limits their effectiveness in applications where candidate embeddings are frequently updated.
+
+\textbf{Implementation Constraints.} Our optimized CUDA implementations are limited to embedding dimensions of at most 128 due to fixed shared-memory layouts and thread-level work partitioning. Additionally, larger values of $k$ increase the overhead of our repeated maximum reductions.
+
+\textbf{Embedding Distribution.} The effectiveness of IVF and Quantized Pruning depends on the underlying embedding distribution. Less structured distributions can require searching more clusters or performing more FP32 similarity computations, reducing the benefits of these optimizations.
+
+\textbf{Generalizability.} Our experiments evaluate hard-negative mining independently of the training process and on a single GPU architecture. The measured mining speedups do not necessarily translate directly into equivalent end-to-end training speedups.
+
+\section{Conclusion}
+
+In this project, we explored several approaches to accelerating hard-negative mining on GPUs. Through shared-memory tiling, register tiling, kernel fusion, and parallel top-$k$ selection, our final exact CUDA implementation achieved speedups of up to $1.61\times$ over PyTorch. We further explored approximate search using IVF and developed a quantized pruning implementation that combines IVF-based threshold generation, INT8 Tensor Core operations, and sparse FP32 verification. Our final implementation achieved mining speedups of up to $10.89\times$ over PyTorch while maintaining a measured recall of 1.0 across all three datasets.
+
+Our results demonstrate the benefits of reducing intermediate memory traffic, exploiting specialized hardware, and avoiding unnecessary full-precision computations. Future work could focus on reducing preprocessing overhead, supporting larger embedding dimensions, efficiently updating candidate indexes, and extending our implementations to multiple GPUs.
+
+\section{Work Distribution}
+
+\textbf{Tanush Paradeshi:} PyTorch and naive CUDA baselines, shared memory and register tiling, the intermediate fused top-$k$ kernels, quantized pruning. \\ 
+\textbf{William Li:} the final Tiled Fused kernel, the IVF kernels. \\ 
+Distribution of credit: 50\%--50\%.
+
+  
+\end{document}

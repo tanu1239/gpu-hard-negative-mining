@@ -1,0 +1,69 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/wl4/hnm_experiments/indexes/random_N100000_D128_C128_native_none_synthetic (B=32 N=100000 D=128, C=128)
+PROFILE_ALLOC|(void**)&d_queries|16384
+PROFILE_PEAK|16384
+PROFILE_ALLOC|(void**)&d_candidates|51200000
+PROFILE_PEAK|51216384
+PROFILE_ALLOC|(void**)&d_centroids|65536
+PROFILE_PEAK|51281920
+PROFILE_ALLOC|(void**)&d_query_labels|128
+PROFILE_PEAK|51282048
+PROFILE_ALLOC|(void**)&d_candidate_labels|400000
+PROFILE_PEAK|51682048
+PROFILE_ALLOC|(void**)&d_centroid_labels|512
+PROFILE_PEAK|51682560
+PROFILE_ALLOC|(void**)&d_offsets|516
+PROFILE_PEAK|51683076
+PROFILE_ALLOC|(void**)&d_probe_scores|16384
+PROFILE_PEAK|51699460
+PROFILE_ALLOC|(void**)&d_probe_ids|16384
+PROFILE_PEAK|51715844
+PROFILE_ALLOC|(void**)&d_scan_scores|163840
+PROFILE_PEAK|51879684
+PROFILE_ALLOC|(void**)&d_scan_indices|163840
+PROFILE_PEAK|52043524
+PROFILE_ALLOC|(void**)&d_topk_scores|1280
+PROFILE_PEAK|52044804
+PROFILE_ALLOC|(void**)&d_topk_indices|1280
+PROFILE_PEAK|52046084
+PROFILE_ALLOC|(void**)&d_counts|512
+PROFILE_PEAK|52046596
+PROFILE_ALLOC|(void**)&d_starts|516
+PROFILE_PEAK|52047112
+PROFILE_ALLOC|(void**)&d_cursor|512
+PROFILE_PEAK|52047624
+PROFILE_ALLOC|(void**)&d_list|16384
+PROFILE_PEAK|52064008
+PROFILE_ALLOC|(void**)&w.partial_scores|16384
+PROFILE_PEAK|52080392
+PROFILE_ALLOC|(void**)&w.partial_indices|16384
+PROFILE_PEAK|52096776
+PROFILE_ALLOC|(void**)&m.scores[b]|16384
+PROFILE_PEAK|52113160
+PROFILE_ALLOC|(void**)&m.indices[b]|16384
+PROFILE_PEAK|52129544
+PROFILE_ALLOC|(void**)&m.scores[b]|16384
+PROFILE_PEAK|52145928
+PROFILE_ALLOC|(void**)&m.indices[b]|16384
+PROFILE_PEAK|52162312
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|52163592
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|52164872
+PROFILE_ALLOC|(void**)&m.scores[b]|1280
+PROFILE_PEAK|52166152
+PROFILE_ALLOC|(void**)&m.indices[b]|1280
+PROFILE_PEAK|52167432
+PROFILE_SETUP|input_transfer|5.230592
+B=32 N=100000 D=128 k=10 C=128 nprobe=128 (largest cluster 858, 4 queries per scan pass)
+Average latency: 1.3999 ms
+  choose clusters 0.2276 ms | group 0.0100 ms | scan 1.1338 ms | merge 0.0094 ms
+PROFILE_STAGE|cluster_selection|0.227595
+PROFILE_STAGE|query_grouping|0.009958
+PROFILE_STAGE|cluster_scan|1.133808
+PROFILE_STAGE|comparison_rebuild|0.009365
+First query indices: 81807 83516 51243 87128 87193 1739 60630 56808 1716 25253 
+First query scores: 0.361091 0.354138 0.348410 0.346806 0.343928 0.336956 0.331963 0.325160 0.323081 0.321818 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)

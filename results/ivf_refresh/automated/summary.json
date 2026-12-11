@@ -1,0 +1,38 @@
+[
+  {
+    "experiment": "sweep",
+    "total": 95,
+    "ok": 95
+  },
+  {
+    "experiment": "end_to_end",
+    "total": 3,
+    "ok": 3
+  },
+  {
+    "experiment": "B_scaling",
+    "total": 21,
+    "ok": 21
+  },
+  {
+    "experiment": "N_scaling",
+    "total": 18,
+    "ok": 18
+  },
+  {
+    "experiment": "k_scaling",
+    "total": 18,
+    "ok": 18
+  },
+  {
+    "experiment": "D_scaling",
+    "total": 21,
+    "ok": 15,
+    "unsupported_dimension": 6
+  },
+  {
+    "experiment": "distribution",
+    "total": 3,
+    "ok": 3
+  }
+]

@@ -1,0 +1,10 @@
+IVF CUDA Hard-Negative Mining
+Data: /tmp/wl4/hnm_experiments/indexes/random_N100000_D64_C128_native_none_synthetic (B=32 N=100000 D=64, C=128)
+B=32 N=100000 D=64 k=10 C=128 nprobe=128 (largest cluster 864, 4 queries per scan pass)
+Average latency: 1.2641 ms
+  choose clusters 0.2161 ms | group 0.0100 ms | scan 1.0207 ms | merge 0.0095 ms
+First query indices: 71722 96591 20601 67745 38903 3569 57325 81599 36555 11703 
+First query scores: 0.522184 0.497791 0.486780 0.474579 0.474551 0.468944 0.455801 0.454221 0.450289 0.443538 
+Basic correctness checks: PASSED
+Score check: PASSED
+Recall@10: 1.0000 (min over queries 1.00)

@@ -1,0 +1,13 @@
+dataset,version,compared_against,break_even_queries,steady_state_saving_ms_per_query,additional_setup_ms
+random,ivf_quantized,pytorch,315488,0.0143,4511.33574029773
+random,ivf_quantized,tiled_fused,531744,0.008484374999999999,4511.284348303101
+glove,ivf_quantized,pytorch,96192,0.19260625,18525.52827123755
+glove,ivf_quantized,tiled_fused,165248,0.112128125,18525.900749604003
+sift,ivf_quantized,pytorch,113056,0.168284375,19025.366301058348
+sift,ivf_quantized,tiled_fused,150432,0.12646875,19024.36722810962
+random,ivf,pytorch,,-0.02325,2717.653001057617
+random,ivf,tiled_fused,,-0.029065624999999998,2717.6016090629882
+glove,ivf,pytorch,128224,0.1394625,17878.965824123778
+glove,ivf,tiled_fused,303136,0.05898437499999999,17879.338302490232
+sift,ivf,pytorch,130144,0.148146875,19279.498676441894
+sift,ivf,tiled_fused,181312,0.10633124999999999,19278.499603493165

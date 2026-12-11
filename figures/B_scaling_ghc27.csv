@@ -1,0 +1,27 @@
+# B sweep, ghc27 (RTX 2080), 2026-12-10, Random data N=100000 D=128 k=10
+# pytorch / tiled_fused: mean of 3 runs from bench.sh (generated random data)
+# ivf (C=64, nprobe=64): mean of 3 runs of the per-query-cluster IVF kernel used for every other IVF
+#   result (commit 78fda23, ivf_old.cu) on a prep.py --random index.
+# ivf_quantized (C=512, nprobe=4): single runs (100 timed iterations each) on a prep.py --random index.
+# Recall@10 = 1.0 for all.
+version,B,latency_ms
+tiled_fused,1,0.4530
+tiled_fused,8,0.4493
+tiled_fused,32,0.4723
+tiled_fused,128,1.6163
+tiled_fused,512,6.3506
+pytorch,1,0.1944
+pytorch,8,0.3353
+pytorch,32,0.6704
+pytorch,128,1.9555
+pytorch,512,7.1804
+ivf,1,0.2844
+ivf,8,0.8639
+ivf,32,3.7232
+ivf,128,15.2071
+ivf,512,61.2560
+ivf_quantized,1,0.1587
+ivf_quantized,8,0.1644
+ivf_quantized,32,0.2000
+ivf_quantized,128,0.4082
+ivf_quantized,512,1.1312
