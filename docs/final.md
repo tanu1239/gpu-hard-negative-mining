@@ -17,21 +17,6 @@ William Li (wl4) · Tanush Paradeshi (tparades)
 <a class="button" href="{{ '/final_report.pdf' | relative_url }}">View Full Report (PDF) ↗</a>
 <a class="button" href="https://github.com/tanu1239/gpu-hard-negative-mining">Source Code ↗</a>
 
-<div class="stats">
-    <div class="stat">
-        <strong>1.61×</strong>
-        <span>Maximum Tiled Fused speedup</span>
-    </div>
-    <div class="stat">
-        <strong>10.89×</strong>
-        <span>Maximum Quantized Pruning speedup</span>
-    </div>
-    <div class="stat">
-        <strong>100%</strong>
-        <span>Measured Quantized Pruning recall</span>
-    </div>
-</div>
-
 ## Abstract
 
 Hard-negative mining is an important operation in contrastive and metric learning that identifies the most similar candidates belonging to a different class from each query. Conventional implementations compute all query-candidate similarities and materialize the entire similarity matrix before performing top-k selection, resulting in substantial computational and memory costs.
