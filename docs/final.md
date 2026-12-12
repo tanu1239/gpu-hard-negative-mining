@@ -98,6 +98,18 @@ The full report contains our complete implementation details, optimization progr
 
 <a class="button" href="{{ '/final_report.pdf' | relative_url }}">Read the Complete Final Report (PDF) ↗</a>
 
+
+## References
+
+1. Robinson, J., Chuang, C.-Y., Sra, S., & Jegelka, S. (2021). [Contrastive Learning with Hard Negative Samples](https://arxiv.org/abs/2010.04592). International Conference on Learning Representations (ICLR).
+
+2. Shanbhag, A., Pirk, H., & Madden, S. (2018). [Efficient Top-K Query Processing on Massively Parallel Hardware](https://doi.org/10.1145/3183713.3183735). ACM SIGMOD International Conference on Management of Data.
+
+3. Johnson, J., Douze, M., & Jégou, H. (2021). [Billion-Scale Similarity Search with GPUs](https://arxiv.org/abs/1702.08734). IEEE Transactions on Big Data.
+
+
 ---
 
 [← Back to Project Overview]({{ '/' | relative_url }})
+
+
