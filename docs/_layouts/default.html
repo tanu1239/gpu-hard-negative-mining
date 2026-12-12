@@ -1,1 +1,59 @@
 
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ page.title }} | GPU Hard-Negative Mining</title>
+    <link rel="stylesheet" href="{{ '/style.css' | relative_url }}">
+</head>
+
+<body>
+
+<nav>
+    <div class="nav-container">
+        <a class="brand" href="{{ '/' | relative_url }}">
+            GPU Hard-Negative Mining
+        </a>
+
+        <div class="nav-links">
+            <a href="{{ '/' | relative_url }}"
+               {% if page.url == '/' %}class="active"{% endif %}>
+                Home
+            </a>
+
+            <a href="{{ '/proposal.html' | relative_url }}"
+               {% if page.url == '/proposal.html' %}class="active"{% endif %}>
+                Proposal
+            </a>
+
+            <a href="{{ '/milestone.html' | relative_url }}"
+               {% if page.url == '/milestone.html' %}class="active"{% endif %}>
+                Milestone Report
+            </a>
+
+            <a href="{{ '/final.html' | relative_url }}"
+               {% if page.url == '/final.html' %}class="active"{% endif %}>
+                Final Report
+            </a>
+
+            <a href="https://github.com/tanu1239/gpu-hard-negative-mining">
+                GitHub ↗
+            </a>
+        </div>
+    </div>
+</nav>
+
+<main>
+    {{ content }}
+</main>
+
+<footer>
+    <p>GPU-Accelerated Hard-Negative Mining for Contrastive Learning</p>
+    <p>William Li &amp; Tanush Paradeshi</p>
+    <p>Carnegie Mellon University · 15-418/618 · Fall 2026</p>
+</footer>
+
+</body>
+</html>
