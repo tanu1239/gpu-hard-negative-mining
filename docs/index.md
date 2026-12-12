@@ -15,21 +15,6 @@ permalink: /
     <a class="button" href="https://github.com/tanu1239/gpu-hard-negative-mining">Source Code</a>
 </div>
 
-<div class="stats">
-    <div class="stat">
-        <strong>10.89×</strong>
-        <span>Maximum mining speedup over PyTorch</span>
-    </div>
-    <div class="stat">
-        <strong>100%</strong>
-        <span>Measured recall with quantized pruning</span>
-    </div>
-    <div class="stat">
-        <strong>1.18M</strong>
-        <span>Candidate embeddings in our largest dataset</span>
-    </div>
-</div>
-
 ## Project Overview
 
 Hard-negative mining is an important operation in contrastive and metric learning. Given a batch of query embeddings and a collection of candidate embeddings, the objective is to identify the most similar candidates belonging to a different class from each query.
