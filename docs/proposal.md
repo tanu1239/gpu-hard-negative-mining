@@ -1,3 +1,10 @@
+---
+layout: default
+title: Project Proposal
+permalink: /proposal.html
+---
+
+# Project Proposal
 
 # GPU-Accelerated Hard-Negative Mining for Contrastive Learning
 
